@@ -1,0 +1,1244 @@
+"""Cross-harness status inspection and idempotent installer for agent-memory.
+
+Wires all six harnesses to the single canonical Claude Code auto-memory store:
+- claude   (Claude Code) — canonical native store + ~/.claude/CLAUDE.md
+- opencode (OpenCode)    — opencode-claude-memory plugin + ~/.config/opencode/AGENTS.md
+- codex    (Codex CLI)   — ~/.codex/AGENTS.md + ~/.codex/hooks.json (SessionStart) + MCP
+- omp      (Oh My Pi)    — ~/.agents/AGENTS.md + ~/.omp/agent/extensions/agent-memory.ts + MCP
+- kiro     (Kiro CLI v3) — ~/.kiro/steering/agent-memory.md + ~/.kiro/hooks/agent-memory.json + MCP
+- agy      (Antigravity) — ~/.gemini/config/AGENTS.md + ~/.gemini/config/hooks.json + MCP
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+ALL_HARNESSES = ("claude", "codex", "opencode", "omp", "kiro", "agy")
+
+HARNESS_ALIASES = {
+    "claude": "claude",
+    "claude-code": "claude",
+    "cc": "claude",
+    "codex": "codex",
+    "opencode": "opencode",
+    "omp": "omp",
+    "oh-my-pi": "omp",
+    "kiro": "kiro",
+    "kiro-cli": "kiro",
+    "krio": "kiro",
+    "krio-cli": "kiro",
+    "agy": "agy",
+    "antigravity": "agy",
+}
+
+MD_BEGIN = "<!-- BEGIN agent-memory managed -->"
+MD_END = "<!-- END agent-memory managed -->"
+TOML_BEGIN = "# BEGIN agent-memory managed"
+TOML_END = "# END agent-memory managed"
+OWNED_MD_MARKER = "<!-- managed-by: agent-memory -->"
+OWNED_TS_MARKER = "// managed-by: agent-memory"
+HOOK_CMD_MARKER = "agent-memory hook "
+MCP_KEY_JSON = "agent-memory"
+MCP_KEY_TOML = "agent_memory"
+AGY_HOOK_KEY = "agent-memory"
+KIRO_HOOK_NAME = "agent-memory-session-start"
+
+
+@dataclass
+class HarnessEnv:
+    home: Path = field(default_factory=Path.home)
+    bin_path: Path = field(default_factory=lambda: Path.home() / ".local" / "bin" / "agent-memory")
+    date_tag: str = field(default_factory=lambda: time.strftime("%Y%m%d"))
+    check_binaries: bool = True
+
+
+def normalize_harnesses(requested: list[str] | None) -> list[str]:
+    if not requested:
+        return list(ALL_HARNESSES)
+    out: list[str] = []
+    for raw in requested:
+        for item in raw.split(","):
+            key = item.strip().lower()
+            if not key:
+                continue
+            if key == "all":
+                for h in ALL_HARNESSES:
+                    if h not in out:
+                        out.append(h)
+                continue
+            resolved = HARNESS_ALIASES.get(key)
+            if resolved is None:
+                raise ValueError(
+                    f"unknown harness {item!r}; expected one of: all, {', '.join(ALL_HARNESSES)}"
+                )
+            if resolved not in out:
+                out.append(resolved)
+    return out or list(ALL_HARNESSES)
+
+
+# ----------------------------------------------------------- safe file IO
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _backup_once(path: Path, date_tag: str) -> Path | None:
+    if not path.is_file():
+        return None
+    backup = path.with_name(f"{path.name}.bak.pre-agent-memory-install-{date_tag}")
+    if backup.exists():
+        return None
+    shutil.copy2(path, backup)
+    return backup
+
+
+def _write_if_changed(
+    path: Path,
+    new_text: str,
+    env: HarnessEnv,
+    dry_run: bool,
+    label: str,
+) -> tuple[bool, str]:
+    old_text = path.read_text(encoding="utf-8") if path.is_file() else None
+    if old_text == new_text:
+        return False, f"unchanged: {label} ({path})"
+    action = "update" if old_text is not None else "create"
+    if dry_run:
+        return True, f"would {action}: {label} ({path})"
+    backup = _backup_once(path, env.date_tag) if old_text is not None else None
+    _atomic_write(path, new_text)
+    suffix = f" [backup: {backup.name}]" if backup else ""
+    return True, f"{action}d: {label} ({path}){suffix}"
+
+
+def _read_json_object(path: Path) -> tuple[dict[str, Any], str | None]:
+    if not path.is_file():
+        return {}, None
+    try:
+        raw = path.read_text(encoding="utf-8")
+        if not raw.strip():
+            return {}, None
+        data = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        return {}, f"invalid JSON in {path}: {exc}"
+    if not isinstance(data, dict):
+        return {}, f"expected JSON object in {path}"
+    return data, None
+
+
+def _upsert_md_managed_block(
+    existing: str | None,
+    block: str,
+    legacy_heading: str | None = None,
+) -> str:
+    wrapped = f"{MD_BEGIN}\n{block.strip()}\n{MD_END}\n"
+    if not existing or not existing.strip():
+        return wrapped
+
+    pattern = re.compile(
+        re.escape(MD_BEGIN) + r".*?" + re.escape(MD_END) + r"\n?",
+        re.DOTALL,
+    )
+    if pattern.search(existing):
+        replaced = pattern.sub(wrapped, existing, count=1)
+        return replaced if replaced.endswith("\n") else replaced + "\n"
+
+    if legacy_heading:
+        lines = existing.splitlines()
+        start_idx = None
+        for idx, line in enumerate(lines):
+            if line.strip().lower() == legacy_heading.lower():
+                start_idx = idx
+                break
+        if start_idx is not None:
+            end_idx = len(lines)
+            for idx in range(start_idx + 1, len(lines)):
+                if lines[idx].startswith("## ") or lines[idx].startswith("# "):
+                    end_idx = idx
+                    break
+            before = "\n".join(lines[:start_idx]).rstrip()
+            after = "\n".join(lines[end_idx:]).lstrip()
+            parts = [p for p in (before, wrapped.rstrip(), after) if p]
+            return "\n\n".join(parts) + "\n"
+
+    return existing.rstrip() + "\n\n" + wrapped
+
+
+def _remove_md_managed_block(existing: str) -> str:
+    pattern = re.compile(
+        r"\n*" + re.escape(MD_BEGIN) + r".*?" + re.escape(MD_END) + r"\n*",
+        re.DOTALL,
+    )
+    cleaned = pattern.sub("\n\n", existing).strip()
+    return (cleaned + "\n") if cleaned else ""
+
+
+def _upsert_toml_managed_block(existing: str | None, block: str) -> str:
+    wrapped = f"{TOML_BEGIN}\n{block.strip()}\n{TOML_END}\n"
+    if not existing or not existing.strip():
+        return wrapped
+    pattern = re.compile(
+        re.escape(TOML_BEGIN) + r".*?" + re.escape(TOML_END) + r"\n?",
+        re.DOTALL,
+    )
+    if pattern.search(existing):
+        replaced = pattern.sub(wrapped, existing, count=1)
+        return replaced if replaced.endswith("\n") else replaced + "\n"
+    return existing.rstrip() + "\n\n" + wrapped
+
+
+def _remove_toml_managed_block(existing: str) -> str:
+    pattern = re.compile(
+        r"\n*" + re.escape(TOML_BEGIN) + r".*?" + re.escape(TOML_END) + r"\n*",
+        re.DOTALL,
+    )
+    cleaned = pattern.sub("\n\n", existing).rstrip()
+    return (cleaned + "\n") if cleaned else ""
+
+
+def _toml_quote(value: str) -> str:
+    return json.dumps(value)
+
+
+# ----------------------------------------------------------- templates
+
+
+def render_shared_agents_md(bin_path: Path) -> str:
+    b = str(bin_path)
+    return f"""# Shared agent instructions
+
+## Shared agent memory (all harnesses)
+
+All agent harnesses — Claude Code, Codex, OpenCode, omp, kiro-cli, and agy — share one canonical memory store per project: Claude Code's auto-memory directory for the current git repository.
+
+Resolve it with:
+
+    {b} path
+
+Session-start recall is automatic across harnesses:
+- **Claude Code** loads `MEMORY.md` natively; **OpenCode** injects `MEMORY.md` + recall via `opencode-claude-memory`.
+- **Codex**, **omp**, **kiro-cli**, and **agy** auto-inject the bounded project memory digest at session start via `{b} hook <harness>` (or the `omp` extension) and expose `memory_digest`, `memory_search`, `memory_show`, `memory_save`, `memory_path`, and `memory_check` via the `agent-memory` MCP server.
+
+Rules:
+
+- Treat injected memories as point-in-time context; verify dated facts against current files and live state before acting.
+- To save a durable fact, prefer the `memory_save` MCP tool (passing `root` = project path) or run `{b} save --file slug.md --name slug --description "one-line summary" --type feedback --title "Title" --source "<kind>: <locator>"` with the body on stdin. It writes the topic file and one index pointer under a lock. `source` is optional but preferred for feedback: one line where `<kind>` is `url`, `file`, `commit`, `session`, `owner`, or `web`. If editing manually, create or update one topic file with frontmatter `name`, `description`, `metadata.type` (`user`, `feedback`, `project`, or `reference`), optionally `source`, then add exactly one line to `MEMORY.md`: `- [Title](file.md) — one-line hook`. Never rewrite the whole index; never duplicate an existing entry.
+- If the user says to ignore or not use memory, proceed without it.
+- Do not maintain a second parallel memory store: keep `~/.codex/memories/` as a read-only legacy archive, keep omp's `memory.backend` off, and keep Kiro/agy writing to this canonical store instead of separate local notes.
+- OpenCode's automatic recall and `memory_search` scan at most 200 files. If a memory is not found, use MCP `memory_search` or run `{b} search "query"`; it searches every topic, including `MEMORY-archive.md` and cold `.md.off` bodies. `memory_show` / `{b} show FILE.md` also falls back to `FILE.md.off`.
+- Cold storage is deliberate: `{b} cold --write` renames the oldest archived project/reference bodies to `<name>.md.off`; their pointers stay in `MEMORY-archive.md` with a `(cold: ...)` suffix.
+- `{b} dream` is a read-only offline pass for stale/provenance review; `{b} sync` only validates and refreshes digest/health (never edits catalogs); run `reconcile`, `compact`, or `cold` only while native writers are idle.
+
+Helper commands:
+
+    {b} status                 # verify memory sharing across all 6 harnesses
+    {b} install                # wire hooks, extensions, steering, and MCP for all harnesses
+    {b} path                   # canonical memory directory for cwd
+    {b} index                  # canonical MEMORY.md
+    {b} digest                 # compact bounded view
+    {b} show FILE              # one topic; falls back to FILE.md.off
+    {b} search QUERY           # full-store search, archive + cold .md.off included
+    {b} save ...               # write topic + index pointer under lock
+    {b} dream                  # read-only stale/provenance report
+    {b} compact --write        # trim index to 20k UTF-16 units (hard Claude limit 25k)
+    {b} cold --write           # archive old bodies as .md.off
+    {b} index-add FILE         # index an existing topic
+"""
+
+
+def render_codex_block(bin_path: Path) -> str:
+    b = str(bin_path)
+    return f"""## Shared agent memory
+
+All agent harnesses (Claude Code, Codex, OpenCode, omp, kiro-cli, agy) share Claude Code's auto-memory directory for the current git project (`{b} path`).
+
+- The project memory digest is auto-injected at `SessionStart` via `~/.codex/hooks.json` (`{b} hook codex`). If a session starts without it, call MCP `memory_digest` or run `{b} digest`.
+- To read full topic detail or search archived/cold `.md.off` entries, use MCP `memory_show` / `memory_search` (passing `root` = project path) or `{b} show FILE.md` / `{b} search "query"`.
+- To save a durable fact, use MCP `memory_save` or `{b} save --file slug.md --name slug --description "summary" --type feedback --title "Title" --source "<kind>: <locator>"` (body on stdin); it writes atomically under a lock.
+- Do not add new entries to `~/.codex/memories/` — it is a read-only legacy archive. Full protocol: `~/.agents/AGENTS.md`."""
+
+
+def render_opencode_agents_md(bin_path: Path) -> str:
+    b = str(bin_path)
+    return f"""# Global instructions
+
+## Memory
+
+One durable memory store is canonical for every harness (Claude Code, Codex, OpenCode, omp, kiro-cli, agy): Claude Code's auto-memory directory for this project, `~/.claude/projects/<project>/memory/`, resolved with `{b} path`.
+
+- The `opencode-claude-memory` plugin injects the `MEMORY.md` index and relevant memories into each session, and OpenCode saves or updates entries with `memory_save` / `memory_delete` directly on the canonical files (zero copies).
+- Codex, omp, kiro-cli, and agy auto-inject the same canonical digest at session start and read/write the same files via `{b}` / MCP.
+- When saving with `{b} save`, add `--source "<kind>: <locator>"` (e.g. `session:<id>`, `url:https://...`, `file:path`, `commit:<sha>`). The plugin scans at most 200 files; `{b} search` covers `MEMORY-archive.md` and cold `.md.off` bodies, and `{b} show FILE.md` falls back to `FILE.md.off`.
+- Codex memory (`~/.codex/memories/`) is a read-only legacy archive; do not re-enable `codex-memory.ts`.
+- Treat memories as point-in-time context; re-verify dated details against live files before acting. Full protocol: `~/.agents/AGENTS.md`.
+"""
+
+
+def render_kiro_steering_md(bin_path: Path) -> str:
+    b = str(bin_path)
+    return f"""{OWNED_MD_MARKER}
+# Shared Agent Memory (All Harnesses)
+
+All agent harnesses on this machine — Claude Code, Codex, OpenCode, omp, kiro-cli, and agy — share one canonical memory store per git project: Claude Code's auto-memory directory (`{b} path`).
+
+- **Automatic recall**: `~/.kiro/hooks/agent-memory.json` runs `{b} hook kiro` on `SessionStart` to inject the project's bounded memory digest. If a workspace is untrusted and hooks did not run, call MCP `memory_digest` (passing `root` = workspace path) or run `{b} digest`.
+- **Deep lookup**: Use MCP `memory_show` / `memory_search` (or `{b} show FILE.md` / `{b} search "query"`). Both search `MEMORY-archive.md` and cold `.md.off` files.
+- **Saving durable facts**: Use MCP `memory_save` (passing `root` = workspace path) or `{b} save --file slug.md --name slug --description "one-line summary" --type feedback --title "Title" --source "<kind>: <locator>"` with the body on stdin. It writes the topic file and `MEMORY.md` pointer atomically under a lock.
+- **Single source of truth**: Always write durable project and user preferences to this canonical store rather than a Kiro-only store. Verify dated memories against current files before acting. If the user asks to ignore memory, skip it. Full protocol: `~/.agents/AGENTS.md`.
+"""
+
+
+def render_agy_agents_md(bin_path: Path) -> str:
+    b = str(bin_path)
+    return f"""{OWNED_MD_MARKER}
+# Shared Agent Memory (All Harnesses)
+
+All agent harnesses on this machine — Claude Code, Codex, OpenCode, omp, kiro-cli, and agy — share one canonical memory store per git project: Claude Code's auto-memory directory (`{b} path`).
+
+- **Automatic recall**: `~/.gemini/config/hooks.json` runs `{b} hook agy` on `SessionStart` to inject the project's bounded memory digest as a system message. You can also refresh it anytime with MCP `memory_digest` (passing `root` = workspace path) or `{b} digest`.
+- **Deep lookup**: Use MCP `memory_show` / `memory_search` (or `{b} show FILE.md` / `{b} search "query"`). Both cover `MEMORY-archive.md` and cold `.md.off` bodies.
+- **Saving durable facts**: Use MCP `memory_save` (passing `root` = workspace path) or `{b} save --file slug.md --name slug --description "one-line summary" --type feedback --title "Title" --source "<kind>: <locator>"` with the body on stdin. It atomically writes the topic file and one `MEMORY.md` pointer under a lock.
+- **Rules**: Treat memories as point-in-time context; verify dated facts against live files before acting. Never maintain a second parallel store. If the user says to ignore memory, proceed without it. Full protocol: `~/.agents/AGENTS.md`.
+"""
+
+
+def render_omp_extension_ts(bin_path: Path) -> str:
+    bin_json = json.dumps(str(bin_path))
+    return f"""{OWNED_TS_MARKER}
+import {{ execFileSync }} from "node:child_process";
+import {{ statSync }} from "node:fs";
+import {{ join }} from "node:path";
+
+const AGENT_MEMORY_BIN = {bin_json};
+const BLOCK_START = "<shared_agent_memory";
+const BLOCK_END = "</shared_agent_memory>";
+
+type CachedDigest = {{
+  cwd: string;
+  memoryDir: string;
+  mtimeMs: number;
+  size: number;
+  content: string;
+}};
+
+let cache: CachedDigest | null = null;
+
+function readIndexStat(memoryDir: string): {{ mtimeMs: number; size: number }} {{
+  try {{
+    const st = statSync(join(memoryDir, "MEMORY.md"));
+    return {{ mtimeMs: st.mtimeMs, size: st.size }};
+  }} catch {{
+    return {{ mtimeMs: -1, size: -1 }};
+  }}
+}}
+
+function loadSharedMemory(cwd: string): string | null {{
+  if (cache && cache.cwd === cwd) {{
+    const st = readIndexStat(cache.memoryDir);
+    if (st.mtimeMs === cache.mtimeMs && st.size === cache.size) {{
+      return cache.content;
+    }}
+  }}
+  try {{
+    const raw = execFileSync(
+      AGENT_MEMORY_BIN,
+      ["--root", cwd, "hook", "omp", "--json"],
+      {{
+        encoding: "utf8",
+        timeout: 4000,
+        stdio: ["ignore", "pipe", "ignore"],
+      }},
+    );
+    const parsed = JSON.parse(raw) as {{
+      memory_dir?: string;
+      content?: string;
+    }};
+    if (!parsed || typeof parsed.content !== "string" || !parsed.content.trim()) {{
+      return null;
+    }}
+    const memoryDir = typeof parsed.memory_dir === "string" ? parsed.memory_dir : "";
+    const st = memoryDir ? readIndexStat(memoryDir) : {{ mtimeMs: -1, size: -1 }};
+    cache = {{
+      cwd,
+      memoryDir,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      content: parsed.content.trimEnd(),
+    }};
+    return cache.content;
+  }} catch {{
+    return null;
+  }}
+}}
+
+function stripExistingBlock(text: string): string {{
+  const start = text.indexOf(BLOCK_START);
+  if (start === -1) return text;
+  const end = text.indexOf(BLOCK_END, start);
+  if (end === -1) return text;
+  const before = text.slice(0, start).trimEnd();
+  const after = text.slice(end + BLOCK_END.length).trimStart();
+  if (before && after) return `${{before}}\\n\\n${{after}}`;
+  return before || after;
+}}
+
+export default function sharedAgentMemoryExtension(pi: any): void {{
+  pi.on("before_agent_start", async (event: any, ctx: any) => {{
+    try {{
+      const cwd =
+        (ctx && typeof ctx.cwd === "string" && ctx.cwd) ||
+        process.cwd();
+      const block = loadSharedMemory(cwd);
+      if (!block) return;
+
+      const current = event?.systemPrompt;
+      if (Array.isArray(current)) {{
+        if (current.some((part: unknown) => part === block)) {{
+          return;
+        }}
+        const filtered = current.filter(
+          (part: unknown) =>
+            typeof part !== "string" || !part.includes(BLOCK_START),
+        );
+        return {{ systemPrompt: [...filtered, block] }};
+      }}
+      if (typeof current === "string") {{
+        if (current.includes(block)) {{
+          return;
+        }}
+        const cleaned = stripExistingBlock(current);
+        return {{ systemPrompt: cleaned ? `${{cleaned}}\\n\\n${{block}}` : block }};
+      }}
+      return {{ systemPrompt: [block] }};
+    }} catch {{
+      // Fail open so memory loading never blocks omp turns.
+      return;
+    }}
+  }});
+}}
+"""
+
+
+# ----------------------------------------------------------- per-harness installers
+
+
+def _ensure_mcp_json(
+    path: Path,
+    env: HarnessEnv,
+    dry_run: bool,
+    label: str,
+) -> tuple[bool, str, str | None]:
+    data, err = _read_json_object(path)
+    if err:
+        return False, "", err
+    servers = data.get("mcpServers")
+    if servers is None:
+        servers = {}
+        data["mcpServers"] = servers
+    if not isinstance(servers, dict):
+        return False, "", f"mcpServers in {path} is not a JSON object"
+
+    desired = {"command": str(env.bin_path), "args": ["mcp"]}
+    if servers.get(MCP_KEY_JSON) == desired:
+        return False, f"unchanged: {label} ({path})", None
+
+    servers[MCP_KEY_JSON] = desired
+    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    changed, msg = _write_if_changed(path, rendered, env, dry_run, label)
+    return changed, msg, None
+
+
+def _remove_mcp_json(
+    path: Path,
+    env: HarnessEnv,
+    dry_run: bool,
+    label: str,
+) -> tuple[bool, str, str | None]:
+    if not path.is_file():
+        return False, f"absent: {label} ({path})", None
+    data, err = _read_json_object(path)
+    if err:
+        return False, "", err
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict) or MCP_KEY_JSON not in servers:
+        return False, f"not configured: {label} ({path})", None
+    del servers[MCP_KEY_JSON]
+    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    changed, msg = _write_if_changed(path, rendered, env, dry_run, label)
+    return changed, msg, None
+
+
+def _install_shared_agents(env: HarnessEnv, dry_run: bool) -> list[str]:
+    agents_md = env.home / ".agents" / "AGENTS.md"
+    _, msg = _write_if_changed(
+        agents_md,
+        render_shared_agents_md(env.bin_path),
+        env,
+        dry_run,
+        "shared AGENTS.md",
+    )
+    return [msg]
+
+
+def _install_claude(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+    del with_mcp  # Claude Code accesses the canonical store natively.
+    msgs: list[str] = []
+    errs: list[str] = []
+    claude_md = env.home / ".claude" / "CLAUDE.md"
+    import_line = "@~/.agents/AGENTS.md"
+    existing = claude_md.read_text(encoding="utf-8") if claude_md.is_file() else ""
+    if import_line in existing:
+        msgs.append(f"unchanged: Claude global CLAUDE.md ({claude_md})")
+    else:
+        new_text = (existing.rstrip() + "\n\n" + import_line + "\n") if existing.strip() else (import_line + "\n")
+        _, msg = _write_if_changed(claude_md, new_text, env, dry_run, "Claude global CLAUDE.md")
+        msgs.append(msg)
+    return msgs, errs
+
+
+def _install_opencode(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+    del with_mcp  # OpenCode uses opencode-claude-memory natively.
+    msgs: list[str] = []
+    errs: list[str] = []
+    oc_agents = env.home / ".config" / "opencode" / "AGENTS.md"
+    _, msg = _write_if_changed(
+        oc_agents,
+        render_opencode_agents_md(env.bin_path),
+        env,
+        dry_run,
+        "OpenCode global AGENTS.md",
+    )
+    msgs.append(msg)
+
+    oc_json = env.home / ".config" / "opencode" / "opencode.json"
+    if oc_json.is_file():
+        data, err = _read_json_object(oc_json)
+        if err:
+            errs.append(err)
+        else:
+            plugins = data.get("plugins")
+            if isinstance(plugins, list) and "opencode-claude-memory" in plugins:
+                msgs.append(f"verified: opencode-claude-memory plugin enabled ({oc_json})")
+            else:
+                if plugins is None:
+                    data["plugins"] = ["opencode-claude-memory"]
+                elif isinstance(plugins, list):
+                    data["plugins"] = [*plugins, "opencode-claude-memory"]
+                else:
+                    errs.append(f"unexpected `plugins` field type in {oc_json}")
+                    return msgs, errs
+                rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+                _, m2 = _write_if_changed(oc_json, rendered, env, dry_run, "OpenCode opencode.json plugin")
+                msgs.append(m2)
+    else:
+        msgs.append(f"note: {oc_json} not found; skipping opencode.json plugin check")
+    return msgs, errs
+
+
+def _codex_hook_entry(bin_path: Path) -> dict[str, Any]:
+    return {
+        "hooks": [
+            {
+                "type": "command",
+                "command": f"{bin_path} hook codex",
+                "timeout": 5,
+                "statusMessage": "Loading shared agent memory",
+            }
+        ]
+    }
+
+
+def _install_codex(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+    msgs: list[str] = []
+    errs: list[str] = []
+
+    # 1. ~/.codex/AGENTS.md (preserve any existing user preamble)
+    codex_md = env.home / ".codex" / "AGENTS.md"
+    existing_md = codex_md.read_text(encoding="utf-8") if codex_md.is_file() else None
+    new_md = _upsert_md_managed_block(
+        existing_md,
+        render_codex_block(env.bin_path),
+        legacy_heading="## Shared agent memory",
+    )
+    _, m1 = _write_if_changed(codex_md, new_md, env, dry_run, "Codex global AGENTS.md")
+    msgs.append(m1)
+
+    # 2. ~/.codex/hooks.json (SessionStart)
+    hooks_path = env.home / ".codex" / "hooks.json"
+    data, err = _read_json_object(hooks_path)
+    if err:
+        errs.append(err)
+    else:
+        hooks_obj = data.setdefault("hooks", {})
+        if not isinstance(hooks_obj, dict):
+            errs.append(f"`hooks` in {hooks_path} is not a JSON object")
+        else:
+            ss = hooks_obj.setdefault("SessionStart", [])
+            if not isinstance(ss, list):
+                errs.append(f"`hooks.SessionStart` in {hooks_path} is not a JSON array")
+            else:
+                desired_cmd = f"{env.bin_path} hook codex"
+                found = False
+                for group in ss:
+                    if not isinstance(group, dict):
+                        continue
+                    inner = group.get("hooks")
+                    if not isinstance(inner, list):
+                        continue
+                    for h in inner:
+                        if isinstance(h, dict) and HOOK_CMD_MARKER in str(h.get("command", "")):
+                            h["type"] = "command"
+                            h["command"] = desired_cmd
+                            h["timeout"] = 5
+                            h["statusMessage"] = "Loading shared agent memory"
+                            found = True
+                if not found:
+                    ss.append(_codex_hook_entry(env.bin_path))
+                rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+                _, m2 = _write_if_changed(hooks_path, rendered, env, dry_run, "Codex SessionStart hook")
+                msgs.append(m2)
+
+    # 3. ~/.codex/config.toml (optional MCP server)
+    if with_mcp:
+        cfg_path = env.home / ".codex" / "config.toml"
+        existing_toml = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else None
+        # Only skip if user manually defined [mcp_servers.agent_memory] outside managed block
+        has_manual = (
+            existing_toml is not None
+            and f"[mcp_servers.{MCP_KEY_TOML}]" in existing_toml
+            and TOML_BEGIN not in existing_toml
+        )
+        if has_manual:
+            msgs.append(f"unchanged: Codex MCP server already defined manually ({cfg_path})")
+        else:
+            toml_block = (
+                f"[mcp_servers.{MCP_KEY_TOML}]\n"
+                f"command = {_toml_quote(str(env.bin_path))}\n"
+                'args = ["mcp"]\n'
+            )
+            new_toml = _upsert_toml_managed_block(existing_toml, toml_block)
+            _, m3 = _write_if_changed(cfg_path, new_toml, env, dry_run, "Codex MCP server")
+            msgs.append(m3)
+
+    return msgs, errs
+
+
+def _install_omp(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+    msgs: list[str] = []
+    errs: list[str] = []
+
+    # 1. ~/.omp/agent/extensions/agent-memory.ts
+    ext_path = env.home / ".omp" / "agent" / "extensions" / "agent-memory.ts"
+    _, m1 = _write_if_changed(
+        ext_path,
+        render_omp_extension_ts(env.bin_path),
+        env,
+        dry_run,
+        "omp shared-memory extension",
+    )
+    msgs.append(m1)
+
+    # 2. ~/.omp/agent/mcp.json
+    if with_mcp:
+        mcp_path = env.home / ".omp" / "agent" / "mcp.json"
+        _, m2, err = _ensure_mcp_json(mcp_path, env, dry_run, "omp MCP server")
+        if err:
+            errs.append(err)
+        else:
+            msgs.append(m2)
+
+    return msgs, errs
+
+
+def _install_kiro(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+    msgs: list[str] = []
+    errs: list[str] = []
+
+    # 1. ~/.kiro/steering/agent-memory.md
+    steer_path = env.home / ".kiro" / "steering" / "agent-memory.md"
+    _, m1 = _write_if_changed(
+        steer_path,
+        render_kiro_steering_md(env.bin_path),
+        env,
+        dry_run,
+        "Kiro global steering",
+    )
+    msgs.append(m1)
+
+    # 2. ~/.kiro/hooks/agent-memory.json (Kiro v1 standalone hook schema)
+    hook_path = env.home / ".kiro" / "hooks" / "agent-memory.json"
+    hook_doc = {
+        "version": "v1",
+        "hooks": [
+            {
+                "name": KIRO_HOOK_NAME,
+                "trigger": "SessionStart",
+                "action": {
+                    "type": "command",
+                    "command": f"{env.bin_path} hook kiro",
+                },
+                "timeout": 5,
+            }
+        ],
+    }
+    _, m2 = _write_if_changed(
+        hook_path,
+        json.dumps(hook_doc, ensure_ascii=False, indent=2) + "\n",
+        env,
+        dry_run,
+        "Kiro global SessionStart hook",
+    )
+    msgs.append(m2)
+
+    # 3. ~/.kiro/settings/mcp.json
+    if with_mcp:
+        mcp_path = env.home / ".kiro" / "settings" / "mcp.json"
+        _, m3, err = _ensure_mcp_json(mcp_path, env, dry_run, "Kiro global MCP server")
+        if err:
+            errs.append(err)
+        else:
+            msgs.append(m3)
+
+    return msgs, errs
+
+
+def _install_agy(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+    msgs: list[str] = []
+    errs: list[str] = []
+
+    # 1. ~/.gemini/config/AGENTS.md
+    agy_md = env.home / ".gemini" / "config" / "AGENTS.md"
+    existing_md = agy_md.read_text(encoding="utf-8") if agy_md.is_file() else None
+    desired_owned = render_agy_agents_md(env.bin_path)
+    if existing_md is None or OWNED_MD_MARKER in existing_md:
+        new_md = desired_owned
+    else:
+        body_without_marker = desired_owned.replace(OWNED_MD_MARKER + "\n", "", 1)
+        new_md = _upsert_md_managed_block(existing_md, body_without_marker)
+    _, m1 = _write_if_changed(agy_md, new_md, env, dry_run, "agy global AGENTS.md")
+    msgs.append(m1)
+
+    # 2. ~/.gemini/config/hooks.json
+    hooks_path = env.home / ".gemini" / "config" / "hooks.json"
+    data, err = _read_json_object(hooks_path)
+    if err:
+        errs.append(err)
+    else:
+        desired_hook = {
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": f"{env.bin_path} hook agy",
+                    "timeout": 5,
+                }
+            ]
+        }
+        data[AGY_HOOK_KEY] = desired_hook
+        rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        _, m2 = _write_if_changed(hooks_path, rendered, env, dry_run, "agy global SessionStart hook")
+        msgs.append(m2)
+
+    # 3. ~/.gemini/config/mcp_config.json
+    if with_mcp:
+        mcp_path = env.home / ".gemini" / "config" / "mcp_config.json"
+        _, m3, err = _ensure_mcp_json(mcp_path, env, dry_run, "agy global MCP server")
+        if err:
+            errs.append(err)
+        else:
+            msgs.append(m3)
+
+    return msgs, errs
+
+
+def install_harnesses(
+    harnesses: list[str],
+    env: HarnessEnv | None = None,
+    dry_run: bool = False,
+    with_mcp: bool = True,
+) -> tuple[int, list[str], list[str]]:
+    env = env or HarnessEnv()
+    messages: list[str] = []
+    errors: list[str] = []
+
+    messages.extend(_install_shared_agents(env, dry_run))
+
+    dispatch = {
+        "claude": _install_claude,
+        "opencode": _install_opencode,
+        "codex": _install_codex,
+        "omp": _install_omp,
+        "kiro": _install_kiro,
+        "agy": _install_agy,
+    }
+    for name in harnesses:
+        m, e = dispatch[name](env, dry_run, with_mcp)
+        messages.extend(m)
+        errors.extend(e)
+
+    return (1 if errors else 0), messages, errors
+
+
+# ----------------------------------------------------------- uninstallers
+
+
+def _remove_owned_file(path: Path, marker: str, dry_run: bool, label: str) -> str:
+    if not path.is_file():
+        return f"absent: {label} ({path})"
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if marker not in text:
+        return f"skipped (not managed by agent-memory): {label} ({path})"
+    if dry_run:
+        return f"would remove: {label} ({path})"
+    path.unlink()
+    return f"removed: {label} ({path})"
+
+
+def uninstall_harnesses(
+    harnesses: list[str],
+    env: HarnessEnv | None = None,
+    dry_run: bool = False,
+) -> tuple[int, list[str], list[str]]:
+    env = env or HarnessEnv()
+    msgs: list[str] = []
+    errs: list[str] = []
+
+    for name in harnesses:
+        if name == "codex":
+            # hooks.json
+            hooks_path = env.home / ".codex" / "hooks.json"
+            if hooks_path.is_file():
+                data, err = _read_json_object(hooks_path)
+                if err:
+                    errs.append(err)
+                else:
+                    ss = data.get("hooks", {}).get("SessionStart")
+                    if isinstance(ss, list):
+                        new_ss = []
+                        removed = False
+                        for group in ss:
+                            if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                                kept = [
+                                    h
+                                    for h in group["hooks"]
+                                    if not (isinstance(h, dict) and HOOK_CMD_MARKER in str(h.get("command", "")))
+                                ]
+                                if len(kept) != len(group["hooks"]):
+                                    removed = True
+                                if kept:
+                                    g2 = dict(group)
+                                    g2["hooks"] = kept
+                                    new_ss.append(g2)
+                            else:
+                                new_ss.append(group)
+                        if removed:
+                            data["hooks"]["SessionStart"] = new_ss
+                            rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+                            _, m = _write_if_changed(hooks_path, rendered, env, dry_run, "Codex SessionStart hook")
+                            msgs.append(m)
+            # config.toml managed block
+            cfg_path = env.home / ".codex" / "config.toml"
+            if cfg_path.is_file():
+                old = cfg_path.read_text(encoding="utf-8")
+                if TOML_BEGIN in old:
+                    new = _remove_toml_managed_block(old)
+                    _, m = _write_if_changed(cfg_path, new, env, dry_run, "Codex MCP server")
+                    msgs.append(m)
+
+        elif name == "omp":
+            ext_path = env.home / ".omp" / "agent" / "extensions" / "agent-memory.ts"
+            msgs.append(_remove_owned_file(ext_path, OWNED_TS_MARKER, dry_run, "omp extension"))
+            mcp_path = env.home / ".omp" / "agent" / "mcp.json"
+            _, m, err = _remove_mcp_json(mcp_path, env, dry_run, "omp MCP server")
+            if err:
+                errs.append(err)
+            else:
+                msgs.append(m)
+
+        elif name == "kiro":
+            steer_path = env.home / ".kiro" / "steering" / "agent-memory.md"
+            msgs.append(_remove_owned_file(steer_path, OWNED_MD_MARKER, dry_run, "Kiro global steering"))
+            hook_path = env.home / ".kiro" / "hooks" / "agent-memory.json"
+            msgs.append(_remove_owned_file(hook_path, KIRO_HOOK_NAME, dry_run, "Kiro global hook"))
+            mcp_path = env.home / ".kiro" / "settings" / "mcp.json"
+            _, m, err = _remove_mcp_json(mcp_path, env, dry_run, "Kiro MCP server")
+            if err:
+                errs.append(err)
+            else:
+                msgs.append(m)
+
+        elif name == "agy":
+            agy_md = env.home / ".gemini" / "config" / "AGENTS.md"
+            if agy_md.is_file():
+                old = agy_md.read_text(encoding="utf-8")
+                if OWNED_MD_MARKER in old:
+                    msgs.append(_remove_owned_file(agy_md, OWNED_MD_MARKER, dry_run, "agy global AGENTS.md"))
+                elif MD_BEGIN in old:
+                    _, m = _write_if_changed(agy_md, _remove_md_managed_block(old), env, dry_run, "agy global AGENTS.md")
+                    msgs.append(m)
+            hooks_path = env.home / ".gemini" / "config" / "hooks.json"
+            if hooks_path.is_file():
+                data, err = _read_json_object(hooks_path)
+                if err:
+                    errs.append(err)
+                elif AGY_HOOK_KEY in data:
+                    del data[AGY_HOOK_KEY]
+                    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+                    _, m = _write_if_changed(hooks_path, rendered, env, dry_run, "agy global hook")
+                    msgs.append(m)
+            mcp_path = env.home / ".gemini" / "config" / "mcp_config.json"
+            _, m, err = _remove_mcp_json(mcp_path, env, dry_run, "agy MCP server")
+            if err:
+                errs.append(err)
+            else:
+                msgs.append(m)
+
+        elif name in ("claude", "opencode"):
+            msgs.append(f"note: {name} uses canonical store natively; no bridge files removed")
+
+    return (1 if errs else 0), msgs, errs
+
+
+# ----------------------------------------------------------- status / doctor
+
+
+def _binary_path(cmd: str, env: HarnessEnv) -> str | None:
+    if not env.check_binaries:
+        return None
+    return shutil.which(cmd)
+
+
+def _kiro_native_memory_rows(home: Path) -> int:
+    total = 0
+    identities = home / ".kiro" / "identities"
+    if not identities.is_dir():
+        return 0
+    for db in identities.rglob("memories.db"):
+        if not db.is_file():
+            continue
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                row = conn.execute("SELECT count(*) FROM memories").fetchone()
+                if row and isinstance(row[0], int):
+                    total += row[0]
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            continue
+    return total
+
+
+def _codex_memories_enabled(home: Path) -> bool:
+    cfg = home / ".codex" / "config.toml"
+    if not cfg.is_file():
+        return False
+    text = cfg.read_text(encoding="utf-8", errors="replace")
+    # Simple check under [features] for memories = true
+    in_features = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_features = s == "[features]"
+            continue
+        if in_features and re.match(r"^memories\s*=\s*true\b", s):
+            return True
+    return False
+
+
+def _omp_native_memory_enabled(home: Path) -> bool:
+    cfg = home / ".omp" / "agent" / "config.yml"
+    if not cfg.is_file():
+        return False
+    text = cfg.read_text(encoding="utf-8", errors="replace")
+    # Flag if backend != off or memories.enabled: true
+    if re.search(r"^\s*backend\s*:\s*(?!off\b)\S+", text, re.MULTILINE):
+        return True
+    if re.search(r"^\s*memories\.enabled\s*:\s*true\b", text, re.MULTILINE):
+        return True
+    return False
+
+
+def inspect_harnesses(core: Any, root: Path, env: HarnessEnv | None = None) -> dict[str, Any]:
+    env = env or HarnessEnv()
+    home = env.home
+
+    shared_agents = (home / ".agents" / "AGENTS.md").is_file()
+
+    # 1. Claude Code
+    claude_md = home / ".claude" / "CLAUDE.md"
+    claude_instr = claude_md.is_file() and "@~/.agents/AGENTS.md" in claude_md.read_text(encoding="utf-8", errors="replace")
+    claude_info = {
+        "harness": "claude",
+        "binary": _binary_path("claude", env),
+        "shared": True,
+        "auto_inject": True,
+        "instructions": claude_instr and shared_agents,
+        "mcp_or_native_tools": True,
+        "native_store_conflict": False,
+        "mode": "canonical (native auto-memory)",
+        "details": [] if (claude_instr and shared_agents) else ["~/.claude/CLAUDE.md missing @~/.agents/AGENTS.md"],
+    }
+
+    # 2. OpenCode
+    oc_json = home / ".config" / "opencode" / "opencode.json"
+    oc_data, oc_err = _read_json_object(oc_json)
+    oc_plugin = isinstance(oc_data.get("plugins"), list) and "opencode-claude-memory" in oc_data["plugins"]
+    oc_md = home / ".config" / "opencode" / "AGENTS.md"
+    oc_instr = oc_md.is_file() and "agent-memory" in oc_md.read_text(encoding="utf-8", errors="replace")
+    oc_legacy_bridge = (home / ".config" / "opencode" / "plugins" / "codex-memory.ts").is_file()
+    oc_details: list[str] = []
+    if oc_err:
+        oc_details.append(oc_err)
+    if not oc_plugin:
+        oc_details.append("opencode-claude-memory not enabled in ~/.config/opencode/opencode.json")
+    if oc_legacy_bridge:
+        oc_details.append("legacy codex-memory.ts plugin is still active")
+    opencode_info = {
+        "harness": "opencode",
+        "binary": _binary_path("opencode", env),
+        "shared": oc_plugin and not oc_legacy_bridge,
+        "auto_inject": oc_plugin,
+        "instructions": oc_instr,
+        "mcp_or_native_tools": oc_plugin,
+        "native_store_conflict": oc_legacy_bridge,
+        "mode": "plugin (opencode-claude-memory)",
+        "details": oc_details,
+    }
+
+    # 3. Codex
+    codex_md = home / ".codex" / "AGENTS.md"
+    codex_instr = codex_md.is_file() and "agent-memory" in codex_md.read_text(encoding="utf-8", errors="replace")
+    codex_hooks_path = home / ".codex" / "hooks.json"
+    codex_hooks_data, codex_hooks_err = _read_json_object(codex_hooks_path)
+    codex_hook = False
+    codex_hook_indices: list[tuple[int, int]] = []
+    for gi, group in enumerate(
+        codex_hooks_data.get("hooks", {}).get("SessionStart", [])
+        if isinstance(codex_hooks_data.get("hooks"), dict)
+        else []
+    ):
+        if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+            for hi, h in enumerate(group["hooks"]):
+                if isinstance(h, dict) and HOOK_CMD_MARKER in str(h.get("command", "")):
+                    codex_hook = True
+                    codex_hook_indices.append((gi, hi))
+    codex_cfg = home / ".codex" / "config.toml"
+    codex_cfg_text = codex_cfg.read_text(encoding="utf-8", errors="replace") if codex_cfg.is_file() else ""
+    codex_mcp = f"[mcp_servers.{MCP_KEY_TOML}]" in codex_cfg_text
+    codex_hook_trusted = True
+    if codex_hook and codex_cfg_text and "hooks.state." in codex_cfg_text:
+        codex_hook_trusted = any(
+            f'hooks.state."{codex_hooks_path}:session_start:{gi}:{hi}"' in codex_cfg_text
+            for gi, hi in codex_hook_indices
+        )
+    codex_conflict = _codex_memories_enabled(home)
+    codex_details: list[str] = []
+    if codex_hooks_err:
+        codex_details.append(codex_hooks_err)
+    if not codex_hook:
+        codex_details.append("no SessionStart memory hook in ~/.codex/hooks.json")
+    elif not codex_hook_trusted:
+        codex_details.append(
+            "SessionStart hook awaits one-time interactive trust in Codex TUI "
+            "(agent_memory MCP tools + AGENTS.md are already active)"
+        )
+    if not codex_mcp:
+        codex_details.append("agent_memory MCP server not in ~/.codex/config.toml")
+    if codex_conflict:
+        codex_details.append("Codex native memories feature is enabled in config.toml")
+    codex_info = {
+        "harness": "codex",
+        "binary": _binary_path("codex", env),
+        "shared": codex_instr and codex_hook and not codex_conflict,
+        "auto_inject": codex_hook,
+        "instructions": codex_instr,
+        "mcp_or_native_tools": codex_mcp,
+        "native_store_conflict": codex_conflict,
+        "mode": "hook + MCP + AGENTS.md",
+        "details": codex_details,
+    }
+
+    # 4. omp
+    omp_ext = home / ".omp" / "agent" / "extensions" / "agent-memory.ts"
+    omp_ext_ok = omp_ext.is_file() and "before_agent_start" in omp_ext.read_text(encoding="utf-8", errors="replace")
+    omp_mcp_data, omp_mcp_err = _read_json_object(home / ".omp" / "agent" / "mcp.json")
+    omp_mcp = isinstance(omp_mcp_data.get("mcpServers"), dict) and MCP_KEY_JSON in omp_mcp_data["mcpServers"]
+    omp_conflict = _omp_native_memory_enabled(home)
+    omp_details: list[str] = []
+    if omp_mcp_err:
+        omp_details.append(omp_mcp_err)
+    if not shared_agents:
+        omp_details.append("~/.agents/AGENTS.md missing")
+    if not omp_ext_ok:
+        omp_details.append("~/.omp/agent/extensions/agent-memory.ts missing")
+    if not omp_mcp:
+        omp_details.append("agent-memory MCP server not in ~/.omp/agent/mcp.json")
+    if omp_conflict:
+        omp_details.append("omp native memory backend is enabled in ~/.omp/agent/config.yml")
+    omp_info = {
+        "harness": "omp",
+        "binary": _binary_path("omp", env),
+        "shared": shared_agents and omp_ext_ok and not omp_conflict,
+        "auto_inject": omp_ext_ok,
+        "instructions": shared_agents,
+        "mcp_or_native_tools": omp_mcp,
+        "native_store_conflict": omp_conflict,
+        "mode": "extension + MCP + ~/.agents/AGENTS.md",
+        "details": omp_details,
+    }
+
+    # 5. kiro-cli
+    kiro_steer = home / ".kiro" / "steering" / "agent-memory.md"
+    kiro_instr = kiro_steer.is_file() and "agent-memory" in kiro_steer.read_text(encoding="utf-8", errors="replace")
+    kiro_hook_path = home / ".kiro" / "hooks" / "agent-memory.json"
+    kiro_hook_data, kiro_hook_err = _read_json_object(kiro_hook_path)
+    kiro_hook = any(
+        isinstance(h, dict)
+        and h.get("trigger") == "SessionStart"
+        and HOOK_CMD_MARKER in str((h.get("action") or {}).get("command", ""))
+        for h in (kiro_hook_data.get("hooks") if isinstance(kiro_hook_data.get("hooks"), list) else [])
+    )
+    kiro_mcp_data, kiro_mcp_err = _read_json_object(home / ".kiro" / "settings" / "mcp.json")
+    kiro_mcp = isinstance(kiro_mcp_data.get("mcpServers"), dict) and MCP_KEY_JSON in kiro_mcp_data["mcpServers"]
+    kiro_native_rows = _kiro_native_memory_rows(home)
+    kiro_details: list[str] = []
+    if kiro_hook_err:
+        kiro_details.append(kiro_hook_err)
+    if kiro_mcp_err:
+        kiro_details.append(kiro_mcp_err)
+    if not kiro_instr:
+        kiro_details.append("~/.kiro/steering/agent-memory.md missing")
+    if not kiro_hook:
+        kiro_details.append("~/.kiro/hooks/agent-memory.json SessionStart hook missing")
+    if not kiro_mcp:
+        kiro_details.append("agent-memory MCP server not in ~/.kiro/settings/mcp.json")
+    if kiro_native_rows > 0:
+        kiro_details.append(f"Kiro native memories.db has {kiro_native_rows} separate rows")
+    kiro_info = {
+        "harness": "kiro",
+        "binary": _binary_path("kiro-cli", env),
+        "shared": kiro_instr and kiro_hook,
+        "auto_inject": kiro_hook,
+        "instructions": kiro_instr,
+        "mcp_or_native_tools": kiro_mcp,
+        "native_store_conflict": kiro_native_rows > 0,
+        "mode": "SessionStart hook + MCP + global steering",
+        "details": kiro_details,
+    }
+
+    # 6. agy
+    agy_md = home / ".gemini" / "config" / "AGENTS.md"
+    agy_instr = agy_md.is_file() and "agent-memory" in agy_md.read_text(encoding="utf-8", errors="replace")
+    agy_hooks_data, agy_hooks_err = _read_json_object(home / ".gemini" / "config" / "hooks.json")
+    agy_hook = False
+    if isinstance(agy_hooks_data, dict):
+        for spec in agy_hooks_data.values():
+            if not isinstance(spec, dict) or spec.get("enabled") is False:
+                continue
+            ss = spec.get("SessionStart")
+            if isinstance(ss, list):
+                for h in ss:
+                    if isinstance(h, dict) and HOOK_CMD_MARKER in str(h.get("command", "")):
+                        agy_hook = True
+    agy_mcp_data, agy_mcp_err = _read_json_object(home / ".gemini" / "config" / "mcp_config.json")
+    agy_mcp = isinstance(agy_mcp_data.get("mcpServers"), dict) and MCP_KEY_JSON in agy_mcp_data["mcpServers"]
+    agy_details: list[str] = []
+    if agy_hooks_err:
+        agy_details.append(agy_hooks_err)
+    if agy_mcp_err:
+        agy_details.append(agy_mcp_err)
+    if not agy_instr:
+        agy_details.append("~/.gemini/config/AGENTS.md missing")
+    if not agy_hook:
+        agy_details.append("SessionStart hook missing in ~/.gemini/config/hooks.json")
+    if not agy_mcp:
+        agy_details.append("agent-memory MCP server not in ~/.gemini/config/mcp_config.json")
+    agy_info = {
+        "harness": "agy",
+        "binary": _binary_path("agy", env),
+        "shared": agy_instr and agy_hook,
+        "auto_inject": agy_hook,
+        "instructions": agy_instr,
+        "mcp_or_native_tools": agy_mcp,
+        "native_store_conflict": False,
+        "mode": "SessionStart hook + MCP + global AGENTS.md",
+        "details": agy_details,
+    }
+
+    # Canonical store health for current project
+    mdir = core.expected_memory_dir(root)
+    data, text, error = core.read_index(root)
+    if error:
+        store_health = core.failed_health(root, mdir, error)
+    else:
+        store_health = core.compute_health(root, mdir, data, text)
+
+    harnesses_list = [claude_info, codex_info, opencode_info, omp_info, kiro_info, agy_info]
+    all_ok = all(item["shared"] and item["mcp_or_native_tools"] and not item["native_store_conflict"] for item in harnesses_list)
+
+    return {
+        "ok": all_ok,
+        "project": str(root),
+        "canonical_memory_dir": str(mdir),
+        "store_health": {
+            "ok": store_health.get("ok", False),
+            "index": store_health.get("index"),
+            "files": store_health.get("files"),
+            "warnings": store_health.get("warnings", []),
+            "error": store_health.get("error"),
+        },
+        "harnesses": harnesses_list,
+    }
+
+
+def format_status_table(report: dict[str, Any]) -> str:
+    lines: list[str] = [
+        f"Project:   {report['project']}",
+        f"Canonical: {report['canonical_memory_dir']}",
+    ]
+    sh = report["store_health"]
+    idx = sh.get("index") or {}
+    files = sh.get("files") or {}
+    if sh.get("ok"):
+        lines.append(
+            f"Store:     OK ({idx.get('lines', 0)} lines / {idx.get('utf16_units', 0)} UTF-16 units, "
+            f"{files.get('total', 0)} hot files, {files.get('cold', 0)} cold)"
+        )
+    else:
+        lines.append(f"Store:     {sh.get('error') or 'needs attention'}")
+    lines.append("")
+    lines.append(f"{'HARNESS':<10} {'STATUS':<10} {'AUTO-INJ':<9} {'RULES':<7} {'TOOLS':<7} {'CONFLICT':<9} MODE")
+    lines.append("-" * 82)
+    for item in report["harnesses"]:
+        status = "SHARED" if (item["shared"] and item["mcp_or_native_tools"]) else ("PARTIAL" if (item["instructions"] or item["auto_inject"]) else "UNWIRED")
+        auto_inj = "yes" if item["auto_inject"] else "no"
+        rules = "yes" if item["instructions"] else "no"
+        tools = "yes" if item["mcp_or_native_tools"] else "no"
+        conflict = "YES" if item["native_store_conflict"] else "no"
+        lines.append(
+            f"{item['harness']:<10} {status:<10} {auto_inj:<9} {rules:<7} {tools:<7} {conflict:<9} {item['mode']}"
+        )
+        for detail in item["details"]:
+            lines.append(f"           ! {detail}")
+    return "\n".join(lines) + "\n"
