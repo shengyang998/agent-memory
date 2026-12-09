@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -91,25 +92,72 @@ def normalize_harnesses(requested: list[str] | None) -> list[str]:
 # ----------------------------------------------------------- safe file IO
 
 
+def _resolve_target(path: Path) -> tuple[Path | None, str | None]:
+    """Resolve symlinks (relative, chained, dangling, or symlinked parents) safely."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return None, f"cannot resolve path {path}: {exc}"
+    try:
+        target = path.resolve(strict=False)
+    except (RuntimeError, OSError) as exc:
+        return None, f"cannot resolve path {path}: {exc}"
+    if target.is_symlink():
+        return None, f"cannot resolve path {path}: unresolved symlink target ({target})"
+    if target.is_dir():
+        return None, f"expected a file at {path}, found a directory ({target})"
+    return target, None
+
+
+def _format_path(path: Path, target: Path | None = None) -> str:
+    if path.is_symlink() and target is not None:
+        return f"{path} -> {target}"
+    return str(path)
+
+
+def _read_text_safe(path: Path) -> tuple[str | None, str | None]:
+    target, err = _resolve_target(path)
+    if err or target is None:
+        return None, err
+    if not target.is_file():
+        return None, None
+    try:
+        return target.read_text(encoding="utf-8"), None
+    except OSError as exc:
+        return None, f"cannot read {_format_path(path, target)}: {exc}"
+
+
 def _atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    target, err = _resolve_target(path)
+    if err or target is None:
+        raise OSError(err or f"cannot resolve {path}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    if target.exists():
+        existing_mode = stat.S_IMODE(target.stat().st_mode)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
-        os.replace(tmp, path)
+        if existing_mode is not None:
+            os.chmod(tmp, existing_mode)
+        os.replace(tmp, target)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
 
 
 def _backup_once(path: Path, date_tag: str) -> Path | None:
-    if not path.is_file():
+    target, err = _resolve_target(path)
+    if err or target is None or not target.is_file():
         return None
     backup = path.with_name(f"{path.name}.bak.pre-agent-memory-install-{date_tag}")
-    if backup.exists():
+    if backup.exists() or backup.is_symlink():
         return None
-    shutil.copy2(path, backup)
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(target, backup)
     return backup
 
 
@@ -119,31 +167,47 @@ def _write_if_changed(
     env: HarnessEnv,
     dry_run: bool,
     label: str,
-) -> tuple[bool, str]:
-    old_text = path.read_text(encoding="utf-8") if path.is_file() else None
+) -> tuple[bool, str, str | None]:
+    target, err = _resolve_target(path)
+    if err or target is None:
+        return False, "", err
+    loc = _format_path(path, target)
+    try:
+        old_text = target.read_text(encoding="utf-8") if target.is_file() else None
+    except OSError as exc:
+        return False, "", f"cannot read {loc}: {exc}"
     if old_text == new_text:
-        return False, f"unchanged: {label} ({path})"
+        return False, f"unchanged: {label} ({loc})", None
     action = "update" if old_text is not None else "create"
     if dry_run:
-        return True, f"would {action}: {label} ({path})"
-    backup = _backup_once(path, env.date_tag) if old_text is not None else None
-    _atomic_write(path, new_text)
+        return True, f"would {action}: {label} ({loc})", None
+    if target.exists() and not os.access(target, os.W_OK):
+        kind = "symlink target" if path.is_symlink() else "file"
+        return False, "", f"{kind} is not writable: {loc}"
+    try:
+        backup = _backup_once(path, env.date_tag) if old_text is not None else None
+        _atomic_write(path, new_text)
+    except OSError as exc:
+        return False, "", f"cannot write {loc}: {exc}"
     suffix = f" [backup: {backup.name}]" if backup else ""
-    return True, f"{action}d: {label} ({path}){suffix}"
+    return True, f"{action}d: {label} ({loc}){suffix}", None
 
 
 def _read_json_object(path: Path) -> tuple[dict[str, Any], str | None]:
-    if not path.is_file():
+    target, err = _resolve_target(path)
+    if err or target is None:
+        return {}, err
+    if not target.is_file():
         return {}, None
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = target.read_text(encoding="utf-8")
         if not raw.strip():
             return {}, None
         data = json.loads(raw)
     except (OSError, ValueError) as exc:
-        return {}, f"invalid JSON in {path}: {exc}"
+        return {}, f"invalid JSON in {_format_path(path, target)}: {exc}"
     if not isinstance(data, dict):
-        return {}, f"expected JSON object in {path}"
+        return {}, f"expected JSON object in {_format_path(path, target)}"
     return data, None
 
 
@@ -205,6 +269,43 @@ _AGY_LEGACY_RULES = (
         end_markers=("Full protocol: `~/.agents/AGENTS.md`.",),
     ),
 )
+
+_ALL_LEGACY_RULES = (
+    *_SHARED_LEGACY_RULES,
+    *_AGY_LEGACY_RULES,
+    *_OPENCODE_LEGACY_RULES,
+    *_CODEX_LEGACY_RULES,
+)
+
+
+def _instruction_file_paths(env: HarnessEnv) -> dict[str, Path]:
+    return {
+        "shared": env.home / ".agents" / "AGENTS.md",
+        "claude": env.home / ".claude" / "CLAUDE.md",
+        "opencode": env.home / ".config" / "opencode" / "AGENTS.md",
+        "codex": env.home / ".codex" / "AGENTS.md",
+        "agy": env.home / ".gemini" / "config" / "AGENTS.md",
+    }
+
+
+def _peers_sharing_target(
+    owner: str,
+    env: HarnessEnv,
+) -> tuple[Path | None, list[str], str | None]:
+    paths = _instruction_file_paths(env)
+    target, err = _resolve_target(paths[owner])
+    if err or target is None:
+        return None, [], err
+    peers: list[str] = []
+    for other, other_path in paths.items():
+        if other == owner:
+            continue
+        if other != "shared" and not other_path.exists() and not other_path.is_symlink():
+            continue
+        other_target, other_err = _resolve_target(other_path)
+        if not other_err and other_target == target:
+            peers.append(other)
+    return target, peers, None
 
 
 def _fenced_line_mask(lines: list[str]) -> list[bool]:
@@ -594,6 +695,9 @@ def _ensure_mcp_json(
     dry_run: bool,
     label: str,
 ) -> tuple[bool, str, str | None]:
+    target, r_err = _resolve_target(path)
+    if r_err or target is None:
+        return False, "", r_err
     data, err = _read_json_object(path)
     if err:
         return False, "", err
@@ -602,16 +706,15 @@ def _ensure_mcp_json(
         servers = {}
         data["mcpServers"] = servers
     if not isinstance(servers, dict):
-        return False, "", f"mcpServers in {path} is not a JSON object"
+        return False, "", f"mcpServers in {_format_path(path, target)} is not a JSON object"
 
     desired = {"command": str(env.bin_path), "args": ["mcp"]}
     if servers.get(MCP_KEY_JSON) == desired:
-        return False, f"unchanged: {label} ({path})", None
+        return False, f"unchanged: {label} ({_format_path(path, target)})", None
 
     servers[MCP_KEY_JSON] = desired
     rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    changed, msg = _write_if_changed(path, rendered, env, dry_run, label)
-    return changed, msg, None
+    return _write_if_changed(path, rendered, env, dry_run, label)
 
 
 def _remove_mcp_json(
@@ -620,83 +723,179 @@ def _remove_mcp_json(
     dry_run: bool,
     label: str,
 ) -> tuple[bool, str, str | None]:
-    if not path.is_file():
+    if not path.exists() and not path.is_symlink():
         return False, f"absent: {label} ({path})", None
+    target, r_err = _resolve_target(path)
+    if r_err or target is None:
+        return False, "", r_err
+    if not target.is_file():
+        return False, f"absent: {label} ({_format_path(path, target)})", None
     data, err = _read_json_object(path)
     if err:
         return False, "", err
     servers = data.get("mcpServers")
     if not isinstance(servers, dict) or MCP_KEY_JSON not in servers:
-        return False, f"not configured: {label} ({path})", None
+        return False, f"not configured: {label} ({_format_path(path, target)})", None
     del servers[MCP_KEY_JSON]
     rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    changed, msg = _write_if_changed(path, rendered, env, dry_run, label)
-    return changed, msg, None
+    return _write_if_changed(path, rendered, env, dry_run, label)
 
 
-def _install_shared_agents(env: HarnessEnv, dry_run: bool) -> list[str]:
-    agents_md = env.home / ".agents" / "AGENTS.md"
-    existing_md = agents_md.read_text(encoding="utf-8") if agents_md.is_file() else None
+def _install_md_instruction_file(
+    owner: str,
+    path: Path,
+    block: str,
+    legacy_rules: tuple[_LegacyMdRule, ...],
+    env: HarnessEnv,
+    dry_run: bool,
+    label: str,
+    handled_targets: dict[Path, Path],
+) -> tuple[list[str], list[str]]:
+    target, peers, err = _peers_sharing_target(owner, env)
+    if err or target is None:
+        return [], [err or f"cannot resolve {path}"]
+
+    if target in handled_targets:
+        first_path = handled_targets[target]
+        return [f"unchanged: {label} ({_format_path(path, target)}; shares target with {first_path})"], []
+
+    if owner != "shared" and "shared" in peers:
+        shared_path = env.home / ".agents" / "AGENTS.md"
+        handled_targets[target] = shared_path
+        return [f"unchanged: {label} ({_format_path(path, target)}; shares target with {shared_path})"], []
+
+    effective_block = render_shared_agents_block(env.bin_path) if peers else block
+    effective_rules = _ALL_LEGACY_RULES if peers else legacy_rules
+
+    existing_md, r_err = _read_text_safe(path)
+    if r_err:
+        return [], [r_err]
+
     new_md = _upsert_md_managed_block(
         existing_md,
-        render_shared_agents_block(env.bin_path),
-        legacy_rules=_SHARED_LEGACY_RULES,
+        effective_block,
+        legacy_rules=effective_rules,
     )
-    _, msg = _write_if_changed(
+    _, msg, w_err = _write_if_changed(path, new_md, env, dry_run, label)
+    if w_err:
+        return [], [w_err]
+    handled_targets[target] = path
+    return [msg], []
+
+
+def _install_shared_agents(
+    env: HarnessEnv,
+    dry_run: bool,
+    handled_targets: dict[Path, Path],
+) -> tuple[list[str], list[str]]:
+    agents_md = env.home / ".agents" / "AGENTS.md"
+    return _install_md_instruction_file(
+        "shared",
         agents_md,
-        new_md,
+        render_shared_agents_block(env.bin_path),
+        _SHARED_LEGACY_RULES,
         env,
         dry_run,
         "shared AGENTS.md",
+        handled_targets,
     )
-    return [msg]
 
 
-def _install_claude(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+def _install_claude(
+    env: HarnessEnv,
+    dry_run: bool,
+    with_mcp: bool,
+    handled_targets: dict[Path, Path],
+) -> tuple[list[str], list[str]]:
     del with_mcp  # Claude Code accesses the canonical store natively.
     msgs: list[str] = []
     errs: list[str] = []
     claude_md = env.home / ".claude" / "CLAUDE.md"
+    target, peers, err = _peers_sharing_target("claude", env)
+    if err or target is None:
+        return msgs, [err or f"cannot resolve {claude_md}"]
+
+    # If ~/.claude/CLAUDE.md shares a symlink target with ~/.agents/AGENTS.md, do not
+    # append `@~/.agents/AGENTS.md` (which would create a self-import loop).
+    if target in handled_targets:
+        first_path = handled_targets[target]
+        msgs.append(f"unchanged: Claude global CLAUDE.md ({_format_path(claude_md, target)}; shares target with {first_path})")
+        return msgs, errs
+    if "shared" in peers:
+        shared_path = env.home / ".agents" / "AGENTS.md"
+        handled_targets[target] = shared_path
+        msgs.append(f"unchanged: Claude global CLAUDE.md ({_format_path(claude_md, target)}; shares target with {shared_path})")
+        return msgs, errs
+    # If ~/.claude/CLAUDE.md shares a symlink target with another harness's AGENTS.md,
+    # write the cross-harness managed block directly instead of Claude-only @import syntax.
+    if peers:
+        return _install_md_instruction_file(
+            "claude",
+            claude_md,
+            render_shared_agents_block(env.bin_path),
+            _ALL_LEGACY_RULES,
+            env,
+            dry_run,
+            "Claude global CLAUDE.md",
+            handled_targets,
+        )
+
     import_line = "@~/.agents/AGENTS.md"
-    existing = claude_md.read_text(encoding="utf-8") if claude_md.is_file() else ""
-    if import_line in existing:
-        msgs.append(f"unchanged: Claude global CLAUDE.md ({claude_md})")
+    existing, r_err = _read_text_safe(claude_md)
+    if r_err:
+        return msgs, [r_err]
+    existing_text = existing or ""
+    if import_line in existing_text:
+        msgs.append(f"unchanged: Claude global CLAUDE.md ({_format_path(claude_md, target)})")
+        handled_targets[target] = claude_md
     else:
-        new_text = (existing.rstrip() + "\n\n" + import_line + "\n") if existing.strip() else (import_line + "\n")
-        _, msg = _write_if_changed(claude_md, new_text, env, dry_run, "Claude global CLAUDE.md")
-        msgs.append(msg)
+        new_text = (
+            (existing_text.rstrip() + "\n\n" + import_line + "\n")
+            if existing_text.strip()
+            else (import_line + "\n")
+        )
+        _, msg, w_err = _write_if_changed(claude_md, new_text, env, dry_run, "Claude global CLAUDE.md")
+        if w_err:
+            errs.append(w_err)
+        else:
+            msgs.append(msg)
+            handled_targets[target] = claude_md
     return msgs, errs
 
 
-def _install_opencode(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+def _install_opencode(
+    env: HarnessEnv,
+    dry_run: bool,
+    with_mcp: bool,
+    handled_targets: dict[Path, Path],
+) -> tuple[list[str], list[str]]:
     del with_mcp  # OpenCode uses opencode-claude-memory natively.
     msgs: list[str] = []
     errs: list[str] = []
     oc_agents = env.home / ".config" / "opencode" / "AGENTS.md"
-    existing_md = oc_agents.read_text(encoding="utf-8") if oc_agents.is_file() else None
-    new_md = _upsert_md_managed_block(
-        existing_md,
-        render_opencode_block(env.bin_path),
-        legacy_rules=_OPENCODE_LEGACY_RULES,
-    )
-    _, msg = _write_if_changed(
+    m1, e1 = _install_md_instruction_file(
+        "opencode",
         oc_agents,
-        new_md,
+        render_opencode_block(env.bin_path),
+        _OPENCODE_LEGACY_RULES,
         env,
         dry_run,
         "OpenCode global AGENTS.md",
+        handled_targets,
     )
-    msgs.append(msg)
+    msgs.extend(m1)
+    errs.extend(e1)
 
     oc_json = env.home / ".config" / "opencode" / "opencode.json"
-    if oc_json.is_file():
+    if oc_json.exists() or oc_json.is_symlink():
         data, err = _read_json_object(oc_json)
         if err:
             errs.append(err)
         else:
             plugins = data.get("plugins")
             if isinstance(plugins, list) and "opencode-claude-memory" in plugins:
-                msgs.append(f"verified: opencode-claude-memory plugin enabled ({oc_json})")
+                target, _ = _resolve_target(oc_json)
+                msgs.append(f"verified: opencode-claude-memory plugin enabled ({_format_path(oc_json, target)})")
             else:
                 if plugins is None:
                     data["plugins"] = ["opencode-claude-memory"]
@@ -706,8 +905,11 @@ def _install_opencode(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[l
                     errs.append(f"unexpected `plugins` field type in {oc_json}")
                     return msgs, errs
                 rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-                _, m2 = _write_if_changed(oc_json, rendered, env, dry_run, "OpenCode opencode.json plugin")
-                msgs.append(m2)
+                _, m2, w_err = _write_if_changed(oc_json, rendered, env, dry_run, "OpenCode opencode.json plugin")
+                if w_err:
+                    errs.append(w_err)
+                else:
+                    msgs.append(m2)
     else:
         msgs.append(f"note: {oc_json} not found; skipping opencode.json plugin check")
     return msgs, errs
@@ -726,20 +928,29 @@ def _codex_hook_entry(bin_path: Path) -> dict[str, Any]:
     }
 
 
-def _install_codex(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+def _install_codex(
+    env: HarnessEnv,
+    dry_run: bool,
+    with_mcp: bool,
+    handled_targets: dict[Path, Path],
+) -> tuple[list[str], list[str]]:
     msgs: list[str] = []
     errs: list[str] = []
 
-    # 1. ~/.codex/AGENTS.md (preserve any existing user settings)
+    # 1. ~/.codex/AGENTS.md (preserve any existing user settings and symlinks)
     codex_md = env.home / ".codex" / "AGENTS.md"
-    existing_md = codex_md.read_text(encoding="utf-8") if codex_md.is_file() else None
-    new_md = _upsert_md_managed_block(
-        existing_md,
+    m1, e1 = _install_md_instruction_file(
+        "codex",
+        codex_md,
         render_codex_block(env.bin_path),
-        legacy_rules=_CODEX_LEGACY_RULES,
+        _CODEX_LEGACY_RULES,
+        env,
+        dry_run,
+        "Codex global AGENTS.md",
+        handled_targets,
     )
-    _, m1 = _write_if_changed(codex_md, new_md, env, dry_run, "Codex global AGENTS.md")
-    msgs.append(m1)
+    msgs.extend(m1)
+    errs.extend(e1)
 
     # 2. ~/.codex/hooks.json (SessionStart)
     hooks_path = env.home / ".codex" / "hooks.json"
@@ -773,48 +984,67 @@ def _install_codex(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list
                 if not found:
                     ss.append(_codex_hook_entry(env.bin_path))
                 rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-                _, m2 = _write_if_changed(hooks_path, rendered, env, dry_run, "Codex SessionStart hook")
-                msgs.append(m2)
+                _, m2, w_err = _write_if_changed(hooks_path, rendered, env, dry_run, "Codex SessionStart hook")
+                if w_err:
+                    errs.append(w_err)
+                else:
+                    msgs.append(m2)
 
     # 3. ~/.codex/config.toml (optional MCP server)
     if with_mcp:
         cfg_path = env.home / ".codex" / "config.toml"
-        existing_toml = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else None
-        # Only skip if user manually defined [mcp_servers.agent_memory] outside managed block
-        has_manual = (
-            existing_toml is not None
-            and f"[mcp_servers.{MCP_KEY_TOML}]" in existing_toml
-            and TOML_BEGIN not in existing_toml
-        )
-        if has_manual:
-            msgs.append(f"unchanged: Codex MCP server already defined manually ({cfg_path})")
+        existing_toml, r_err = _read_text_safe(cfg_path)
+        if r_err:
+            errs.append(r_err)
         else:
-            toml_block = (
-                f"[mcp_servers.{MCP_KEY_TOML}]\n"
-                f"command = {_toml_quote(str(env.bin_path))}\n"
-                'args = ["mcp"]\n'
+            # Only skip if user manually defined [mcp_servers.agent_memory] outside managed block
+            has_manual = (
+                existing_toml is not None
+                and f"[mcp_servers.{MCP_KEY_TOML}]" in existing_toml
+                and TOML_BEGIN not in existing_toml
             )
-            new_toml = _upsert_toml_managed_block(existing_toml, toml_block)
-            _, m3 = _write_if_changed(cfg_path, new_toml, env, dry_run, "Codex MCP server")
-            msgs.append(m3)
+            if has_manual:
+                target, _ = _resolve_target(cfg_path)
+                msgs.append(f"unchanged: Codex MCP server already defined manually ({_format_path(cfg_path, target)})")
+            else:
+                toml_block = (
+                    f"[mcp_servers.{MCP_KEY_TOML}]\n"
+                    f"command = {_toml_quote(str(env.bin_path))}\n"
+                    'args = ["mcp"]\n'
+                )
+                new_toml = _upsert_toml_managed_block(existing_toml, toml_block)
+                _, m3, w_err = _write_if_changed(cfg_path, new_toml, env, dry_run, "Codex MCP server")
+                if w_err:
+                    errs.append(w_err)
+                else:
+                    msgs.append(m3)
 
     return msgs, errs
 
 
-def _install_omp(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+def _install_omp(
+    env: HarnessEnv,
+    dry_run: bool,
+    with_mcp: bool,
+    handled_targets: dict[Path, Path],
+) -> tuple[list[str], list[str]]:
+    del handled_targets
     msgs: list[str] = []
     errs: list[str] = []
 
     # 1. ~/.omp/agent/extensions/agent-memory.ts
     ext_path = env.home / ".omp" / "agent" / "extensions" / "agent-memory.ts"
-    _, m1 = _write_if_changed(
+    _, m1, w_err = _write_if_changed(
         ext_path,
         render_omp_extension_ts(env.bin_path),
         env,
         dry_run,
         "omp shared-memory extension",
     )
-    msgs.append(m1)
+    if w_err:
+        errs.append(w_err)
+    else:
+        msgs.append(m1)
 
     # 2. ~/.omp/agent/mcp.json
     if with_mcp:
@@ -828,20 +1058,29 @@ def _install_omp(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[s
     return msgs, errs
 
 
-def _install_kiro(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+def _install_kiro(
+    env: HarnessEnv,
+    dry_run: bool,
+    with_mcp: bool,
+    handled_targets: dict[Path, Path],
+) -> tuple[list[str], list[str]]:
+    del handled_targets
     msgs: list[str] = []
     errs: list[str] = []
 
     # 1. ~/.kiro/steering/agent-memory.md
     steer_path = env.home / ".kiro" / "steering" / "agent-memory.md"
-    _, m1 = _write_if_changed(
+    _, m1, w_err1 = _write_if_changed(
         steer_path,
         render_kiro_steering_md(env.bin_path),
         env,
         dry_run,
         "Kiro global steering",
     )
-    msgs.append(m1)
+    if w_err1:
+        errs.append(w_err1)
+    else:
+        msgs.append(m1)
 
     # 2. ~/.kiro/hooks/agent-memory.json (Kiro v1 standalone hook schema)
     hook_path = env.home / ".kiro" / "hooks" / "agent-memory.json"
@@ -859,14 +1098,17 @@ def _install_kiro(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[
             }
         ],
     }
-    _, m2 = _write_if_changed(
+    _, m2, w_err2 = _write_if_changed(
         hook_path,
         json.dumps(hook_doc, ensure_ascii=False, indent=2) + "\n",
         env,
         dry_run,
         "Kiro global SessionStart hook",
     )
-    msgs.append(m2)
+    if w_err2:
+        errs.append(w_err2)
+    else:
+        msgs.append(m2)
 
     # 3. ~/.kiro/settings/mcp.json
     if with_mcp:
@@ -880,20 +1122,29 @@ def _install_kiro(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[
     return msgs, errs
 
 
-def _install_agy(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[str], list[str]]:
+def _install_agy(
+    env: HarnessEnv,
+    dry_run: bool,
+    with_mcp: bool,
+    handled_targets: dict[Path, Path],
+) -> tuple[list[str], list[str]]:
     msgs: list[str] = []
     errs: list[str] = []
 
-    # 1. ~/.gemini/config/AGENTS.md (preserve any existing user settings)
+    # 1. ~/.gemini/config/AGENTS.md (preserve any existing user settings and symlinks)
     agy_md = env.home / ".gemini" / "config" / "AGENTS.md"
-    existing_md = agy_md.read_text(encoding="utf-8") if agy_md.is_file() else None
-    new_md = _upsert_md_managed_block(
-        existing_md,
+    m1, e1 = _install_md_instruction_file(
+        "agy",
+        agy_md,
         render_agy_block(env.bin_path),
-        legacy_rules=_AGY_LEGACY_RULES,
+        _AGY_LEGACY_RULES,
+        env,
+        dry_run,
+        "agy global AGENTS.md",
+        handled_targets,
     )
-    _, m1 = _write_if_changed(agy_md, new_md, env, dry_run, "agy global AGENTS.md")
-    msgs.append(m1)
+    msgs.extend(m1)
+    errs.extend(e1)
 
     # 2. ~/.gemini/config/hooks.json
     hooks_path = env.home / ".gemini" / "config" / "hooks.json"
@@ -912,8 +1163,11 @@ def _install_agy(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[s
         }
         data[AGY_HOOK_KEY] = desired_hook
         rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        _, m2 = _write_if_changed(hooks_path, rendered, env, dry_run, "agy global SessionStart hook")
-        msgs.append(m2)
+        _, m2, w_err = _write_if_changed(hooks_path, rendered, env, dry_run, "agy global SessionStart hook")
+        if w_err:
+            errs.append(w_err)
+        else:
+            msgs.append(m2)
 
     # 3. ~/.gemini/config/mcp_config.json
     if with_mcp:
@@ -936,8 +1190,11 @@ def install_harnesses(
     env = env or HarnessEnv()
     messages: list[str] = []
     errors: list[str] = []
+    handled_targets: dict[Path, Path] = {}
 
-    messages.extend(_install_shared_agents(env, dry_run))
+    m_shared, e_shared = _install_shared_agents(env, dry_run, handled_targets)
+    messages.extend(m_shared)
+    errors.extend(e_shared)
 
     dispatch = {
         "claude": _install_claude,
@@ -948,7 +1205,7 @@ def install_harnesses(
         "agy": _install_agy,
     }
     for name in harnesses:
-        m, e = dispatch[name](env, dry_run, with_mcp)
+        m, e = dispatch[name](env, dry_run, with_mcp, handled_targets)
         messages.extend(m)
         errors.extend(e)
 
@@ -971,38 +1228,76 @@ def _remove_owned_file(path: Path, marker: str, dry_run: bool, label: str) -> st
 
 
 def _uninstall_md_managed_block(
+    owner: str,
     path: Path,
     env: HarnessEnv,
     dry_run: bool,
     label: str,
+    removing_owners: set[str],
+    handled_targets: dict[Path, Path],
     legacy_rules: tuple[_LegacyMdRule, ...] = (),
-) -> str | None:
-    if not path.is_file():
-        return None
-    old = path.read_text(encoding="utf-8")
+) -> tuple[str | None, str | None]:
+    if not path.exists() and not path.is_symlink():
+        return None, None
+    target, peers, err = _peers_sharing_target(owner, env)
+    if err or target is None:
+        return None, err
+    if target in handled_targets:
+        return None, None
+    if not target.is_file():
+        # Dangling symlink: leave user's symlink untouched.
+        return None, None
+
+    remaining_peers = [p for p in peers if p not in removing_owners]
+    if remaining_peers:
+        paths = _instruction_file_paths(env)
+        peer_list = ", ".join(str(paths[p]) for p in remaining_peers)
+        return (
+            f"skipped: {label} ({_format_path(path, target)}; target shared with remaining harness: {peer_list})",
+            None,
+        )
+
+    old, r_err = _read_text_safe(path)
+    if r_err or old is None:
+        return None, r_err
+
     if MD_BEGIN in old and MD_END in old:
         cleaned = _remove_md_managed_block(old)
     elif legacy_rules:
         lines = old.splitlines()
         span = _find_legacy_md_section(lines, legacy_rules)
         if span is None:
-            return None
+            return None, None
         start_idx, end_idx = span
         before = "\n".join(lines[:start_idx]).rstrip()
         after = "\n".join(lines[end_idx:]).lstrip()
         parts = [p for p in (before, after) if p]
         cleaned = ("\n\n".join(parts) + "\n") if parts else ""
     else:
-        return None
+        return None, None
 
     if not cleaned:
+        paths = _instruction_file_paths(env)
+        has_symlink_ref = path.is_symlink() or any(paths[p].is_symlink() for p in peers)
+        if has_symlink_ref:
+            # Preserve any user symlinks; only clear the managed block from the target.
+            _, msg, w_err = _write_if_changed(path, "", env, dry_run, label)
+            if not w_err:
+                handled_targets[target] = path
+            return (None if w_err else msg), w_err
+        handled_targets[target] = path
         if dry_run:
-            return f"would remove: {label} ({path})"
-        path.unlink()
-        return f"removed: {label} ({path})"
+            return f"would remove: {label} ({path})", None
+        try:
+            path.unlink()
+        except OSError as exc:
+            return None, f"cannot remove {path}: {exc}"
+        return f"removed: {label} ({path})", None
 
-    _, msg = _write_if_changed(path, cleaned, env, dry_run, label)
-    return msg
+    _, msg, w_err = _write_if_changed(path, cleaned, env, dry_run, label)
+    if not w_err:
+        handled_targets[target] = path
+    return (None if w_err else msg), w_err
 
 
 def uninstall_harnesses(
@@ -1013,21 +1308,30 @@ def uninstall_harnesses(
     env = env or HarnessEnv()
     msgs: list[str] = []
     errs: list[str] = []
+    removing_owners = set(harnesses)
+    if set(ALL_HARNESSES).issubset(removing_owners):
+        removing_owners.add("shared")
+    handled_targets: dict[Path, Path] = {}
 
     for name in harnesses:
         if name == "codex":
-            # AGENTS.md managed block (preserve all user settings)
-            m_md = _uninstall_md_managed_block(
+            # AGENTS.md managed block (preserve all user settings and symlinks)
+            m_md, e_md = _uninstall_md_managed_block(
+                "codex",
                 env.home / ".codex" / "AGENTS.md",
                 env,
                 dry_run,
                 "Codex global AGENTS.md",
+                removing_owners,
+                handled_targets,
             )
-            if m_md:
+            if e_md:
+                errs.append(e_md)
+            elif m_md:
                 msgs.append(m_md)
             # hooks.json
             hooks_path = env.home / ".codex" / "hooks.json"
-            if hooks_path.is_file():
+            if hooks_path.exists() or hooks_path.is_symlink():
                 data, err = _read_json_object(hooks_path)
                 if err:
                     errs.append(err)
@@ -1054,16 +1358,24 @@ def uninstall_harnesses(
                         if removed:
                             data["hooks"]["SessionStart"] = new_ss
                             rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-                            _, m = _write_if_changed(hooks_path, rendered, env, dry_run, "Codex SessionStart hook")
-                            msgs.append(m)
+                            _, m, w_err = _write_if_changed(hooks_path, rendered, env, dry_run, "Codex SessionStart hook")
+                            if w_err:
+                                errs.append(w_err)
+                            else:
+                                msgs.append(m)
             # config.toml managed block
             cfg_path = env.home / ".codex" / "config.toml"
-            if cfg_path.is_file():
-                old = cfg_path.read_text(encoding="utf-8")
-                if TOML_BEGIN in old:
+            if cfg_path.exists() or cfg_path.is_symlink():
+                old, r_err = _read_text_safe(cfg_path)
+                if r_err:
+                    errs.append(r_err)
+                elif old and TOML_BEGIN in old:
                     new = _remove_toml_managed_block(old)
-                    _, m = _write_if_changed(cfg_path, new, env, dry_run, "Codex MCP server")
-                    msgs.append(m)
+                    _, m, w_err = _write_if_changed(cfg_path, new, env, dry_run, "Codex MCP server")
+                    if w_err:
+                        errs.append(w_err)
+                    else:
+                        msgs.append(m)
 
         elif name == "omp":
             ext_path = env.home / ".omp" / "agent" / "extensions" / "agent-memory.ts"
@@ -1089,25 +1401,33 @@ def uninstall_harnesses(
 
         elif name == "agy":
             agy_md = env.home / ".gemini" / "config" / "AGENTS.md"
-            m_md = _uninstall_md_managed_block(
+            m_md, e_md = _uninstall_md_managed_block(
+                "agy",
                 agy_md,
                 env,
                 dry_run,
                 "agy global AGENTS.md",
+                removing_owners,
+                handled_targets,
                 legacy_rules=_AGY_LEGACY_RULES[:1],
             )
-            if m_md:
+            if e_md:
+                errs.append(e_md)
+            elif m_md:
                 msgs.append(m_md)
             hooks_path = env.home / ".gemini" / "config" / "hooks.json"
-            if hooks_path.is_file():
+            if hooks_path.exists() or hooks_path.is_symlink():
                 data, err = _read_json_object(hooks_path)
                 if err:
                     errs.append(err)
                 elif AGY_HOOK_KEY in data:
                     del data[AGY_HOOK_KEY]
                     rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-                    _, m = _write_if_changed(hooks_path, rendered, env, dry_run, "agy global hook")
-                    msgs.append(m)
+                    _, m, w_err = _write_if_changed(hooks_path, rendered, env, dry_run, "agy global hook")
+                    if w_err:
+                        errs.append(w_err)
+                    else:
+                        msgs.append(m)
             mcp_path = env.home / ".gemini" / "config" / "mcp_config.json"
             _, m, err = _remove_mcp_json(mcp_path, env, dry_run, "agy MCP server")
             if err:
@@ -1116,27 +1436,50 @@ def uninstall_harnesses(
                 msgs.append(m)
 
         elif name == "opencode":
-            m_md = _uninstall_md_managed_block(
+            m_md, e_md = _uninstall_md_managed_block(
+                "opencode",
                 env.home / ".config" / "opencode" / "AGENTS.md",
                 env,
                 dry_run,
                 "OpenCode global AGENTS.md",
+                removing_owners,
+                handled_targets,
             )
-            if m_md:
+            if e_md:
+                errs.append(e_md)
+            elif m_md:
                 msgs.append(m_md)
             msgs.append("note: opencode uses canonical store natively; plugin config left intact")
 
         elif name == "claude":
+            m_md, e_md = _uninstall_md_managed_block(
+                "claude",
+                env.home / ".claude" / "CLAUDE.md",
+                env,
+                dry_run,
+                "Claude global CLAUDE.md",
+                removing_owners,
+                handled_targets,
+            )
+            if e_md:
+                errs.append(e_md)
+            elif m_md:
+                msgs.append(m_md)
             msgs.append("note: claude uses canonical store natively; no bridge files removed")
 
-    if set(ALL_HARNESSES).issubset(set(harnesses)):
-        m_shared = _uninstall_md_managed_block(
+    if "shared" in removing_owners:
+        m_shared, e_shared = _uninstall_md_managed_block(
+            "shared",
             env.home / ".agents" / "AGENTS.md",
             env,
             dry_run,
             "shared AGENTS.md",
+            removing_owners,
+            handled_targets,
         )
-        if m_shared:
+        if e_shared:
+            errs.append(e_shared)
+        elif m_shared:
             msgs.append(m_shared)
 
     return (1 if errs else 0), msgs, errs
@@ -1214,22 +1557,26 @@ def inspect_harnesses(core: Any, root: Path, env: HarnessEnv | None = None) -> d
 
     # 1. Claude Code
     claude_md = home / ".claude" / "CLAUDE.md"
-    claude_instr = claude_md.is_file() and "@~/.agents/AGENTS.md" in claude_md.read_text(encoding="utf-8", errors="replace")
+    claude_text = claude_md.read_text(encoding="utf-8", errors="replace") if claude_md.is_file() else ""
+    claude_imports_shared = "@~/.agents/AGENTS.md" in claude_text
+    claude_has_direct = "agent-memory" in claude_text
+    claude_ok = (claude_imports_shared and shared_agents) or claude_has_direct
     claude_details: list[str] = []
-    if not claude_instr:
-        claude_details.append("~/.claude/CLAUDE.md missing @~/.agents/AGENTS.md")
-    if not shared_agents:
-        claude_details.append(
-            "~/.agents/AGENTS.md missing agent-memory instructions"
-            if shared_agents_exists
-            else "~/.agents/AGENTS.md missing"
-        )
+    if not claude_ok:
+        if not claude_imports_shared and not claude_has_direct:
+            claude_details.append("~/.claude/CLAUDE.md missing @~/.agents/AGENTS.md")
+        if not shared_agents and not claude_has_direct:
+            claude_details.append(
+                "~/.agents/AGENTS.md missing agent-memory instructions"
+                if shared_agents_exists
+                else "~/.agents/AGENTS.md missing"
+            )
     claude_info = {
         "harness": "claude",
         "binary": _binary_path("claude", env),
         "shared": True,
         "auto_inject": True,
-        "instructions": claude_instr and shared_agents,
+        "instructions": claude_ok,
         "mcp_or_native_tools": True,
         "native_store_conflict": False,
         "mode": "canonical (native auto-memory)",
@@ -1284,8 +1631,13 @@ def inspect_harnesses(core: Any, root: Path, env: HarnessEnv | None = None) -> d
     codex_mcp = f"[mcp_servers.{MCP_KEY_TOML}]" in codex_cfg_text
     codex_hook_trusted = True
     if codex_hook and codex_cfg_text and "hooks.state." in codex_cfg_text:
+        hook_paths = {str(codex_hooks_path)}
+        resolved_hooks, r_err = _resolve_target(codex_hooks_path)
+        if not r_err and resolved_hooks is not None:
+            hook_paths.add(str(resolved_hooks))
         codex_hook_trusted = any(
-            f'hooks.state."{codex_hooks_path}:session_start:{gi}:{hi}"' in codex_cfg_text
+            f'hooks.state."{hp}:session_start:{gi}:{hi}"' in codex_cfg_text
+            for hp in hook_paths
             for gi, hi in codex_hook_indices
         )
     codex_conflict = _codex_memories_enabled(home)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -390,6 +391,306 @@ def test_partial_uninstall_keeps_shared_agents_md(tmp_path: Path) -> None:
     assert not (env.home / ".codex" / "AGENTS.md").exists()
     shared_text = (env.home / ".agents" / "AGENTS.md").read_text(encoding="utf-8")
     assert harnesses.MD_BEGIN in shared_text
+
+
+def test_install_and_uninstall_preserve_dotfiles_symlinks_and_permissions(tmp_path: Path) -> None:
+    env, _repo = _make_env(tmp_path)
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+
+    # 1. Absolute symlink (~/.agents/AGENTS.md -> dotfiles/shared.md)
+    real_shared = dotfiles / "shared.md"
+    real_shared.write_text("# Dotfiles Shared\n\nKeep diffs small.\n", encoding="utf-8")
+    real_shared.chmod(0o644)
+    shared_link = env.home / ".agents" / "AGENTS.md"
+    shared_link.parent.mkdir(parents=True)
+    shared_link.symlink_to(real_shared)
+
+    # 2. Relative symlink (~/.codex/AGENTS.md -> ../../dotfiles/codex.md)
+    real_codex = dotfiles / "codex.md"
+    real_codex.write_text("# Dotfiles Codex\n\nExplain concisely.\n", encoding="utf-8")
+    real_codex.chmod(0o640)
+    codex_link = env.home / ".codex" / "AGENTS.md"
+    codex_link.parent.mkdir(parents=True)
+    rel_codex = os.path.relpath(real_codex, codex_link.parent)
+    codex_link.symlink_to(rel_codex)
+
+    # 3. Chained symlink (~/.codex/config.toml -> intermediate -> dotfiles/config.toml)
+    real_toml = dotfiles / "config.toml"
+    real_toml.write_text('model = "gpt-5"\n', encoding="utf-8")
+    real_toml.chmod(0o644)
+    mid_toml = tmp_path / "mid-config.toml"
+    mid_toml.symlink_to(real_toml)
+    toml_link = env.home / ".codex" / "config.toml"
+    toml_link.symlink_to(mid_toml)
+
+    # 4. Symlinked MCP JSON and CLAUDE.md
+    real_mcp = dotfiles / "agy-mcp.json"
+    real_mcp.write_text(
+        json.dumps({"mcpServers": {"keep-me": {"command": "/bin/true", "args": []}}}) + "\n",
+        encoding="utf-8",
+    )
+    real_mcp.chmod(0o644)
+    mcp_link = env.home / ".gemini" / "config" / "mcp_config.json"
+    mcp_link.parent.mkdir(parents=True)
+    mcp_link.symlink_to(real_mcp)
+
+    real_claude = dotfiles / "CLAUDE.md"
+    real_claude.write_text("# Claude Dotfiles\n", encoding="utf-8")
+    real_claude.chmod(0o644)
+    claude_link = env.home / ".claude" / "CLAUDE.md"
+    claude_link.parent.mkdir(parents=True)
+    claude_link.symlink_to(real_claude)
+
+    # Install
+    rc, _msgs, errs = harnesses.install_harnesses(["claude", "codex", "agy"], env=env)
+    assert rc == 0
+    assert errs == []
+
+    # Every symlink must still be a symlink with its original link target unchanged
+    assert shared_link.is_symlink() and os.readlink(shared_link) == str(real_shared)
+    assert codex_link.is_symlink() and os.readlink(codex_link) == rel_codex
+    assert toml_link.is_symlink() and os.readlink(toml_link) == str(mid_toml)
+    assert mid_toml.is_symlink() and os.readlink(mid_toml) == str(real_toml)
+    assert mcp_link.is_symlink() and os.readlink(mcp_link) == str(real_mcp)
+    assert claude_link.is_symlink() and os.readlink(claude_link) == str(real_claude)
+
+    # Target files received managed content while preserving user settings and modes
+    assert "Keep diffs small." in real_shared.read_text(encoding="utf-8")
+    assert harnesses.MD_BEGIN in real_shared.read_text(encoding="utf-8")
+    assert stat.S_IMODE(real_shared.stat().st_mode) == 0o644
+
+    assert "Explain concisely." in real_codex.read_text(encoding="utf-8")
+    assert harnesses.MD_BEGIN in real_codex.read_text(encoding="utf-8")
+    assert stat.S_IMODE(real_codex.stat().st_mode) == 0o640
+
+    assert 'model = "gpt-5"' in real_toml.read_text(encoding="utf-8")
+    assert harnesses.TOML_BEGIN in real_toml.read_text(encoding="utf-8")
+    assert stat.S_IMODE(real_toml.stat().st_mode) == 0o644
+
+    mcp_data = json.loads(real_mcp.read_text(encoding="utf-8"))
+    assert "keep-me" in mcp_data["mcpServers"]
+    assert "agent-memory" in mcp_data["mcpServers"]
+
+    assert "@~/.agents/AGENTS.md" in real_claude.read_text(encoding="utf-8")
+    assert "# Claude Dotfiles" in real_claude.read_text(encoding="utf-8")
+
+    # Backups live alongside the symlink, not inside the user's dotfiles repo
+    assert not any(p.name.endswith(f".bak.pre-agent-memory-install-{env.date_tag}") for p in dotfiles.iterdir())
+    assert (codex_link.parent / f"AGENTS.md.bak.pre-agent-memory-install-{env.date_tag}").is_file()
+
+    # Re-install is idempotent
+    rc2, msgs2, errs2 = harnesses.install_harnesses(["claude", "codex", "agy"], env=env)
+    assert rc2 == 0
+    assert errs2 == []
+    assert all(m.startswith(("unchanged:", "verified:")) for m in msgs2)
+
+    # Uninstall preserves all symlinks and user settings
+    rc3, _msgs3, errs3 = harnesses.uninstall_harnesses(list(harnesses.ALL_HARNESSES), env=env)
+    assert rc3 == 0
+    assert errs3 == []
+    assert shared_link.is_symlink() and codex_link.is_symlink() and toml_link.is_symlink() and mcp_link.is_symlink()
+    assert real_shared.read_text(encoding="utf-8") == "# Dotfiles Shared\n\nKeep diffs small.\n"
+    assert real_codex.read_text(encoding="utf-8") == "# Dotfiles Codex\n\nExplain concisely.\n"
+    assert harnesses.TOML_BEGIN not in real_toml.read_text(encoding="utf-8")
+    assert 'model = "gpt-5"' in real_toml.read_text(encoding="utf-8")
+    mcp_after = json.loads(real_mcp.read_text(encoding="utf-8"))
+    assert "keep-me" in mcp_after["mcpServers"]
+    assert "agent-memory" not in mcp_after["mcpServers"]
+
+
+def test_all_harnesses_symlinked_to_single_shared_agents_md(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, repo = _make_env(tmp_path)
+    monkeypatch.setenv("HOME", str(env.home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("AGENT_MEMORY_HOME", raising=False)
+
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    single_md = dotfiles / "AGENTS.md"
+    single_md.write_text("# Unified User Rules\n\nKeep code clean.\n", encoding="utf-8")
+
+    links = [
+        env.home / ".agents" / "AGENTS.md",
+        env.home / ".claude" / "CLAUDE.md",
+        env.home / ".config" / "opencode" / "AGENTS.md",
+        env.home / ".codex" / "AGENTS.md",
+        env.home / ".gemini" / "config" / "AGENTS.md",
+    ]
+    for link in links:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(single_md)
+
+    (env.home / ".config" / "opencode" / "opencode.json").write_text("{}", encoding="utf-8")
+
+    # Install all harnesses: must write ONE managed block without self-import or thrashing
+    rc, _msgs, errs = harnesses.install_harnesses(list(harnesses.ALL_HARNESSES), env=env)
+    assert rc == 0
+    assert errs == []
+    for link in links:
+        assert link.is_symlink() and link.resolve() == single_md.resolve()
+
+    content = single_md.read_text(encoding="utf-8")
+    assert "# Unified User Rules\n\nKeep code clean." in content
+    assert content.count(harnesses.MD_BEGIN) == 1
+    assert content.count(harnesses.MD_END) == 1
+    assert "## Shared agent memory (all harnesses)" in content
+    assert "@~/.agents/AGENTS.md" not in content  # No self-import loop in CLAUDE.md
+
+    # Second install must be completely idempotent (no thrashing across harnesses)
+    rc2, msgs2, errs2 = harnesses.install_harnesses(list(harnesses.ALL_HARNESSES), env=env)
+    assert rc2 == 0
+    assert errs2 == []
+    assert all(m.startswith(("unchanged:", "verified:")) for m in msgs2)
+
+    # Status reports all 6 harnesses SHARED (including Claude without @import)
+    report = harnesses.inspect_harnesses(core, core.project_root(str(repo)), env=env)
+    assert report["ok"] is True
+    assert all(item["instructions"] is True for item in report["harnesses"])
+
+    # Partial uninstall of codex must NOT strip the shared managed block used by other harnesses
+    rc3, msgs3, errs3 = harnesses.uninstall_harnesses(["codex"], env=env)
+    assert rc3 == 0
+    assert errs3 == []
+    assert any("target shared with remaining harness" in m for m in msgs3)
+    assert harnesses.MD_BEGIN in single_md.read_text(encoding="utf-8")
+    assert all(link.is_symlink() for link in links)
+
+    # Full uninstall removes the managed block cleanly while keeping user content and all symlinks
+    rc4, _msgs4, errs4 = harnesses.uninstall_harnesses(list(harnesses.ALL_HARNESSES), env=env)
+    assert rc4 == 0
+    assert errs4 == []
+    assert single_md.read_text(encoding="utf-8") == "# Unified User Rules\n\nKeep code clean.\n"
+    assert all(link.is_symlink() for link in links)
+
+
+def test_two_harnesses_sharing_non_shared_symlink_target(tmp_path: Path) -> None:
+    env, _repo = _make_env(tmp_path)
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    pair_md = dotfiles / "codex-and-agy.md"
+    pair_md.write_text("# Shared Codex + Agy Rules\n", encoding="utf-8")
+
+    codex_link = env.home / ".codex" / "AGENTS.md"
+    codex_link.parent.mkdir(parents=True)
+    codex_link.symlink_to(pair_md)
+
+    agy_link = env.home / ".gemini" / "config" / "AGENTS.md"
+    agy_link.parent.mkdir(parents=True)
+    agy_link.symlink_to(pair_md)
+
+    # Dry-run should only plan to update the shared target once
+    rc_dry, msgs_dry, errs_dry = harnesses.install_harnesses(["codex", "agy"], env=env, dry_run=True)
+    assert rc_dry == 0
+    assert errs_dry == []
+    assert sum(1 for m in msgs_dry if m.startswith("would update:") and "AGENTS.md" in m) == 1
+    assert pair_md.read_text(encoding="utf-8") == "# Shared Codex + Agy Rules\n"
+
+    # Real install writes all-harnesses block once; separate re-installs never thrash
+    rc, _msgs, errs = harnesses.install_harnesses(["codex", "agy"], env=env)
+    assert rc == 0
+    assert errs == []
+    text = pair_md.read_text(encoding="utf-8")
+    assert "# Shared Codex + Agy Rules" in text
+    assert "## Shared agent memory (all harnesses)" in text
+    assert text.count(harnesses.MD_BEGIN) == 1
+    assert codex_link.is_symlink() and agy_link.is_symlink()
+
+    rc_c, msgs_c, errs_c = harnesses.install_harnesses(["codex"], env=env)
+    assert rc_c == 0 and errs_c == []
+    assert all(m.startswith("unchanged:") for m in msgs_c)
+
+    rc_a, msgs_a, errs_a = harnesses.install_harnesses(["agy"], env=env)
+    assert rc_a == 0 and errs_a == []
+    assert all(m.startswith("unchanged:") for m in msgs_a)
+
+    # Partial uninstall of codex keeps the block because agy still shares the target
+    rc_u1, _msgs_u1, errs_u1 = harnesses.uninstall_harnesses(["codex"], env=env)
+    assert rc_u1 == 0 and errs_u1 == []
+    assert harnesses.MD_BEGIN in pair_md.read_text(encoding="utf-8")
+
+    # Uninstalling both codex and agy cleans the managed block and keeps both symlinks
+    rc_u2, _msgs_u2, errs_u2 = harnesses.uninstall_harnesses(["codex", "agy"], env=env)
+    assert rc_u2 == 0 and errs_u2 == []
+    assert pair_md.read_text(encoding="utf-8") == "# Shared Codex + Agy Rules\n"
+    assert codex_link.is_symlink() and agy_link.is_symlink()
+
+
+def test_dangling_symlink_creates_target_and_uninstall_keeps_symlink(tmp_path: Path) -> None:
+    env, _repo = _make_env(tmp_path)
+    missing_target = tmp_path / "dotfiles" / "nested" / "codex-agents.md"
+    codex_link = env.home / ".codex" / "AGENTS.md"
+    codex_link.parent.mkdir(parents=True)
+    codex_link.symlink_to(missing_target)
+
+    # Install creates the target through the dangling symlink without replacing the link
+    rc, _msgs, errs = harnesses.install_harnesses(["codex"], env=env)
+    assert rc == 0
+    assert errs == []
+    assert codex_link.is_symlink()
+    assert missing_target.is_file()
+    assert harnesses.MD_BEGIN in missing_target.read_text(encoding="utf-8")
+
+    # Uninstall clears the managed block from the target without deleting the user's symlink
+    rc2, _msgs2, errs2 = harnesses.uninstall_harnesses(["codex"], env=env)
+    assert rc2 == 0
+    assert errs2 == []
+    assert codex_link.is_symlink()
+    assert missing_target.is_file()
+    assert missing_target.read_text(encoding="utf-8") == ""
+
+
+def test_symlink_loop_directory_target_and_readonly_target_fail_safely(tmp_path: Path) -> None:
+    env, _repo = _make_env(tmp_path)
+
+    # 1. Symlink loop
+    codex_dir = env.home / ".codex"
+    codex_dir.mkdir(parents=True)
+    loop_a = codex_dir / "AGENTS.md"
+    loop_b = codex_dir / "loop.md"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    rc_loop, _msgs_loop, errs_loop = harnesses.install_harnesses(["codex"], env=env)
+    assert rc_loop == 1
+    assert any("cannot resolve path" in e for e in errs_loop)
+    assert loop_a.is_symlink() and os.readlink(loop_a) == str(loop_b)
+
+    # 2. Symlink pointing to a directory
+    target_dir = tmp_path / "not-a-file"
+    target_dir.mkdir()
+    agy_dir = env.home / ".gemini" / "config"
+    agy_dir.mkdir(parents=True)
+    agy_link = agy_dir / "AGENTS.md"
+    agy_link.symlink_to(target_dir)
+
+    rc_dir, _msgs_dir, errs_dir = harnesses.install_harnesses(["agy"], env=env)
+    assert rc_dir == 1
+    assert any("found a directory" in e for e in errs_dir)
+    assert agy_link.is_symlink() and target_dir.is_dir()
+
+    # 3. Read-only symlink target (e.g. Nix store / immutable dotfiles)
+    ro_dir = tmp_path / "ro-store"
+    ro_dir.mkdir()
+    ro_file = ro_dir / "AGENTS.md"
+    ro_file.write_text("# Managed by Nix\n", encoding="utf-8")
+    oc_dir = env.home / ".config" / "opencode"
+    oc_dir.mkdir(parents=True)
+    oc_link = oc_dir / "AGENTS.md"
+    oc_link.symlink_to(ro_file)
+    ro_file.chmod(0o444)
+    ro_dir.chmod(0o555)
+    try:
+        rc_ro, _msgs_ro, errs_ro = harnesses.install_harnesses(["opencode"], env=env)
+        assert rc_ro == 1
+        assert errs_ro
+        assert oc_link.is_symlink() and os.readlink(oc_link) == str(ro_file)
+        assert ro_file.read_text(encoding="utf-8") == "# Managed by Nix\n"
+    finally:
+        ro_dir.chmod(0o755)
+        ro_file.chmod(0o644)
 
 
 def test_status_detects_parallel_store_conflicts(

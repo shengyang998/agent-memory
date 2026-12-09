@@ -60,7 +60,7 @@ agent-memory install
 agent-memory install --harness claude,codex,opencode
 ```
 
-Existing config files are backed up once before modification (`*.bak.pre-agent-memory-install-YYYYMMDD`). User settings in `AGENTS.md` files (`~/.agents/AGENTS.md`, `~/.config/opencode/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.gemini/config/AGENTS.md`), `CLAUDE.md`, hooks, and sibling MCP servers are always preserved — `agent-memory` only manages its own delimited block (`<!-- BEGIN agent-memory managed -->` … `<!-- END agent-memory managed -->`) rather than overwriting whole `AGENTS.md` files.
+Existing config files are backed up once before modification (`*.bak.pre-agent-memory-install-YYYYMMDD`). User settings in `AGENTS.md` files (`~/.agents/AGENTS.md`, `~/.config/opencode/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.gemini/config/AGENTS.md`), `CLAUDE.md`, hooks, and sibling MCP servers are always preserved — `agent-memory` only manages its own delimited block (`<!-- BEGIN agent-memory managed -->` … `<!-- END agent-memory managed -->`) rather than overwriting whole `AGENTS.md` files. Symlinked config/instruction files (e.g. dotfiles repos or multiple harnesses symlinked to one shared `AGENTS.md`) are updated through their resolved target without breaking the symlink, avoiding duplicate blocks or self-imports.
 
 Verify everything with:
 
