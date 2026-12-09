@@ -147,10 +147,153 @@ def _read_json_object(path: Path) -> tuple[dict[str, Any], str | None]:
     return data, None
 
 
+@dataclass(frozen=True)
+class _LegacyMdRule:
+    heading: str
+    required_markers: tuple[str, ...] = ("agent-memory",)
+    end_markers: tuple[str, ...] = ()
+    leading_marker: str | None = None
+
+
+_SHARED_LEGACY_RULES = (
+    _LegacyMdRule(
+        heading="## Shared agent memory (all harnesses)",
+        required_markers=("agent-memory",),
+        end_markers=("index-add FILE",),
+    ),
+)
+
+_OPENCODE_LEGACY_RULES = (
+    _LegacyMdRule(
+        heading="## Shared agent memory",
+        required_markers=("agent-memory",),
+        end_markers=("Full protocol: `~/.agents/AGENTS.md`.",),
+    ),
+    _LegacyMdRule(
+        heading="## Memory",
+        required_markers=("agent-memory", "One durable memory store is canonical"),
+        end_markers=("Full protocol: `~/.agents/AGENTS.md`.",),
+    ),
+)
+
+_CODEX_LEGACY_RULES = (
+    _LegacyMdRule(
+        heading="## Shared agent memory",
+        required_markers=("agent-memory",),
+        end_markers=(
+            "Full protocol: `~/.agents/AGENTS.md`.",
+            "Details: `~/.agents/AGENTS.md`.",
+        ),
+    ),
+)
+
+_AGY_LEGACY_RULES = (
+    _LegacyMdRule(
+        heading="# Shared Agent Memory (All Harnesses)",
+        required_markers=("agent-memory",),
+        end_markers=("Full protocol: `~/.agents/AGENTS.md`.",),
+        leading_marker=OWNED_MD_MARKER,
+    ),
+    _LegacyMdRule(
+        heading="## Shared agent memory (all harnesses)",
+        required_markers=("agent-memory",),
+        end_markers=("Full protocol: `~/.agents/AGENTS.md`.",),
+    ),
+    _LegacyMdRule(
+        heading="## Shared agent memory",
+        required_markers=("agent-memory",),
+        end_markers=("Full protocol: `~/.agents/AGENTS.md`.",),
+    ),
+)
+
+
+def _fenced_line_mask(lines: list[str]) -> list[bool]:
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    mask: list[bool] = []
+    for line in lines:
+        stripped = line.lstrip(" ")
+        leading_spaces = len(line) - len(stripped)
+        if not in_fence:
+            if leading_spaces <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
+                ch = stripped[0]
+                run = len(stripped) - len(stripped.lstrip(ch))
+                if ch == "~" or ch not in stripped[run:]:
+                    in_fence = True
+                    fence_char = ch
+                    fence_len = run
+                    mask.append(True)
+                    continue
+            mask.append(False)
+        else:
+            mask.append(True)
+            if leading_spaces <= 3 and stripped.startswith(fence_char * fence_len):
+                if not stripped.lstrip(fence_char).strip():
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+    return mask
+
+
+def _find_legacy_md_section(
+    lines: list[str],
+    rules: tuple[_LegacyMdRule, ...],
+) -> tuple[int, int] | None:
+    if not rules:
+        return None
+    fenced = _fenced_line_mask(lines)
+    for rule in rules:
+        target_heading = rule.heading.lower()
+        for idx, line in enumerate(lines):
+            if fenced[idx]:
+                continue
+            if rule.leading_marker is not None:
+                if line.strip() != rule.leading_marker:
+                    continue
+                h_idx = idx + 1
+                while h_idx < len(lines) and not lines[h_idx].strip():
+                    h_idx += 1
+                if h_idx >= len(lines) or fenced[h_idx]:
+                    continue
+                if lines[h_idx].strip().lower() != target_heading:
+                    continue
+                start_idx = idx
+                scan_from = h_idx + 1
+            else:
+                if line.strip().lower() != target_heading:
+                    continue
+                start_idx = idx
+                scan_from = idx + 1
+
+            heading_end = len(lines)
+            for j in range(scan_from, len(lines)):
+                if not fenced[j] and (lines[j].startswith("## ") or lines[j].startswith("# ")):
+                    heading_end = j
+                    break
+
+            section_text = "\n".join(lines[start_idx:heading_end])
+            if not all(marker in section_text for marker in rule.required_markers):
+                continue
+
+            end_idx = heading_end
+            if rule.end_markers:
+                last_marker_idx = None
+                for k in range(scan_from, heading_end):
+                    if not fenced[k] and any(em in lines[k] for em in rule.end_markers):
+                        last_marker_idx = k
+                if last_marker_idx is not None:
+                    end_idx = last_marker_idx + 1
+
+            return start_idx, end_idx
+    return None
+
+
 def _upsert_md_managed_block(
     existing: str | None,
     block: str,
     legacy_heading: str | None = None,
+    legacy_rules: tuple[_LegacyMdRule, ...] = (),
 ) -> str:
     wrapped = f"{MD_BEGIN}\n{block.strip()}\n{MD_END}\n"
     if not existing or not existing.strip():
@@ -161,22 +304,18 @@ def _upsert_md_managed_block(
         re.DOTALL,
     )
     if pattern.search(existing):
-        replaced = pattern.sub(wrapped, existing, count=1)
+        replaced = pattern.sub(lambda _m: wrapped, existing, count=1)
         return replaced if replaced.endswith("\n") else replaced + "\n"
 
+    rules = legacy_rules
     if legacy_heading:
+        rules = (*rules, _LegacyMdRule(heading=legacy_heading))
+
+    if rules:
         lines = existing.splitlines()
-        start_idx = None
-        for idx, line in enumerate(lines):
-            if line.strip().lower() == legacy_heading.lower():
-                start_idx = idx
-                break
-        if start_idx is not None:
-            end_idx = len(lines)
-            for idx in range(start_idx + 1, len(lines)):
-                if lines[idx].startswith("## ") or lines[idx].startswith("# "):
-                    end_idx = idx
-                    break
+        span = _find_legacy_md_section(lines, rules)
+        if span is not None:
+            start_idx, end_idx = span
             before = "\n".join(lines[:start_idx]).rstrip()
             after = "\n".join(lines[end_idx:]).lstrip()
             parts = [p for p in (before, wrapped.rstrip(), after) if p]
@@ -190,8 +329,10 @@ def _remove_md_managed_block(existing: str) -> str:
         r"\n*" + re.escape(MD_BEGIN) + r".*?" + re.escape(MD_END) + r"\n*",
         re.DOTALL,
     )
-    cleaned = pattern.sub("\n\n", existing).strip()
-    return (cleaned + "\n") if cleaned else ""
+    cleaned = pattern.sub("\n\n", existing)
+    if not cleaned.strip():
+        return ""
+    return cleaned.strip("\n") + "\n"
 
 
 def _upsert_toml_managed_block(existing: str | None, block: str) -> str:
@@ -203,7 +344,7 @@ def _upsert_toml_managed_block(existing: str | None, block: str) -> str:
         re.DOTALL,
     )
     if pattern.search(existing):
-        replaced = pattern.sub(wrapped, existing, count=1)
+        replaced = pattern.sub(lambda _m: wrapped, existing, count=1)
         return replaced if replaced.endswith("\n") else replaced + "\n"
     return existing.rstrip() + "\n\n" + wrapped
 
@@ -224,11 +365,9 @@ def _toml_quote(value: str) -> str:
 # ----------------------------------------------------------- templates
 
 
-def render_shared_agents_md(bin_path: Path) -> str:
+def render_shared_agents_block(bin_path: Path) -> str:
     b = str(bin_path)
-    return f"""# Shared agent instructions
-
-## Shared agent memory (all harnesses)
+    return f"""## Shared agent memory (all harnesses)
 
 All agent harnesses — Claude Code, Codex, OpenCode, omp, kiro-cli, and agy — share one canonical memory store per project: Claude Code's auto-memory directory for the current git repository.
 
@@ -263,8 +402,11 @@ Helper commands:
     {b} dream                  # read-only stale/provenance report
     {b} compact --write        # trim index to 20k UTF-16 units (hard Claude limit 25k)
     {b} cold --write           # archive old bodies as .md.off
-    {b} index-add FILE         # index an existing topic
-"""
+    {b} index-add FILE         # index an existing topic"""
+
+
+def render_shared_agents_md(bin_path: Path) -> str:
+    return render_shared_agents_block(bin_path) + "\n"
 
 
 def render_codex_block(bin_path: Path) -> str:
@@ -279,11 +421,9 @@ All agent harnesses (Claude Code, Codex, OpenCode, omp, kiro-cli, agy) share Cla
 - Do not add new entries to `~/.codex/memories/` — it is a read-only legacy archive. Full protocol: `~/.agents/AGENTS.md`."""
 
 
-def render_opencode_agents_md(bin_path: Path) -> str:
+def render_opencode_block(bin_path: Path) -> str:
     b = str(bin_path)
-    return f"""# Global instructions
-
-## Memory
+    return f"""## Shared agent memory
 
 One durable memory store is canonical for every harness (Claude Code, Codex, OpenCode, omp, kiro-cli, agy): Claude Code's auto-memory directory for this project, `~/.claude/projects/<project>/memory/`, resolved with `{b} path`.
 
@@ -291,8 +431,11 @@ One durable memory store is canonical for every harness (Claude Code, Codex, Ope
 - Codex, omp, kiro-cli, and agy auto-inject the same canonical digest at session start and read/write the same files via `{b}` / MCP.
 - When saving with `{b} save`, add `--source "<kind>: <locator>"` (e.g. `session:<id>`, `url:https://...`, `file:path`, `commit:<sha>`). The plugin scans at most 200 files; `{b} search` covers `MEMORY-archive.md` and cold `.md.off` bodies, and `{b} show FILE.md` falls back to `FILE.md.off`.
 - Codex memory (`~/.codex/memories/`) is a read-only legacy archive; do not re-enable `codex-memory.ts`.
-- Treat memories as point-in-time context; re-verify dated details against live files before acting. Full protocol: `~/.agents/AGENTS.md`.
-"""
+- Treat memories as point-in-time context; re-verify dated details against live files before acting. Full protocol: `~/.agents/AGENTS.md`."""
+
+
+def render_opencode_agents_md(bin_path: Path) -> str:
+    return render_opencode_block(bin_path) + "\n"
 
 
 def render_kiro_steering_md(bin_path: Path) -> str:
@@ -309,18 +452,20 @@ All agent harnesses on this machine — Claude Code, Codex, OpenCode, omp, kiro-
 """
 
 
-def render_agy_agents_md(bin_path: Path) -> str:
+def render_agy_block(bin_path: Path) -> str:
     b = str(bin_path)
-    return f"""{OWNED_MD_MARKER}
-# Shared Agent Memory (All Harnesses)
+    return f"""## Shared agent memory (all harnesses)
 
 All agent harnesses on this machine — Claude Code, Codex, OpenCode, omp, kiro-cli, and agy — share one canonical memory store per git project: Claude Code's auto-memory directory (`{b} path`).
 
 - **Automatic recall**: `~/.gemini/config/hooks.json` runs `{b} hook agy` on `SessionStart` to inject the project's bounded memory digest as a system message. You can also refresh it anytime with MCP `memory_digest` (passing `root` = workspace path) or `{b} digest`.
 - **Deep lookup**: Use MCP `memory_show` / `memory_search` (or `{b} show FILE.md` / `{b} search "query"`). Both cover `MEMORY-archive.md` and cold `.md.off` bodies.
 - **Saving durable facts**: Use MCP `memory_save` (passing `root` = workspace path) or `{b} save --file slug.md --name slug --description "one-line summary" --type feedback --title "Title" --source "<kind>: <locator>"` with the body on stdin. It atomically writes the topic file and one `MEMORY.md` pointer under a lock.
-- **Rules**: Treat memories as point-in-time context; verify dated facts against live files before acting. Never maintain a second parallel store. If the user says to ignore memory, proceed without it. Full protocol: `~/.agents/AGENTS.md`.
-"""
+- **Rules**: Treat memories as point-in-time context; verify dated facts against live files before acting. Never maintain a second parallel store. If the user says to ignore memory, proceed without it. Full protocol: `~/.agents/AGENTS.md`."""
+
+
+def render_agy_agents_md(bin_path: Path) -> str:
+    return render_agy_block(bin_path) + "\n"
 
 
 def render_omp_extension_ts(bin_path: Path) -> str:
@@ -491,9 +636,15 @@ def _remove_mcp_json(
 
 def _install_shared_agents(env: HarnessEnv, dry_run: bool) -> list[str]:
     agents_md = env.home / ".agents" / "AGENTS.md"
+    existing_md = agents_md.read_text(encoding="utf-8") if agents_md.is_file() else None
+    new_md = _upsert_md_managed_block(
+        existing_md,
+        render_shared_agents_block(env.bin_path),
+        legacy_rules=_SHARED_LEGACY_RULES,
+    )
     _, msg = _write_if_changed(
         agents_md,
-        render_shared_agents_md(env.bin_path),
+        new_md,
         env,
         dry_run,
         "shared AGENTS.md",
@@ -522,9 +673,15 @@ def _install_opencode(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[l
     msgs: list[str] = []
     errs: list[str] = []
     oc_agents = env.home / ".config" / "opencode" / "AGENTS.md"
+    existing_md = oc_agents.read_text(encoding="utf-8") if oc_agents.is_file() else None
+    new_md = _upsert_md_managed_block(
+        existing_md,
+        render_opencode_block(env.bin_path),
+        legacy_rules=_OPENCODE_LEGACY_RULES,
+    )
     _, msg = _write_if_changed(
         oc_agents,
-        render_opencode_agents_md(env.bin_path),
+        new_md,
         env,
         dry_run,
         "OpenCode global AGENTS.md",
@@ -573,13 +730,13 @@ def _install_codex(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list
     msgs: list[str] = []
     errs: list[str] = []
 
-    # 1. ~/.codex/AGENTS.md (preserve any existing user preamble)
+    # 1. ~/.codex/AGENTS.md (preserve any existing user settings)
     codex_md = env.home / ".codex" / "AGENTS.md"
     existing_md = codex_md.read_text(encoding="utf-8") if codex_md.is_file() else None
     new_md = _upsert_md_managed_block(
         existing_md,
         render_codex_block(env.bin_path),
-        legacy_heading="## Shared agent memory",
+        legacy_rules=_CODEX_LEGACY_RULES,
     )
     _, m1 = _write_if_changed(codex_md, new_md, env, dry_run, "Codex global AGENTS.md")
     msgs.append(m1)
@@ -727,15 +884,14 @@ def _install_agy(env: HarnessEnv, dry_run: bool, with_mcp: bool) -> tuple[list[s
     msgs: list[str] = []
     errs: list[str] = []
 
-    # 1. ~/.gemini/config/AGENTS.md
+    # 1. ~/.gemini/config/AGENTS.md (preserve any existing user settings)
     agy_md = env.home / ".gemini" / "config" / "AGENTS.md"
     existing_md = agy_md.read_text(encoding="utf-8") if agy_md.is_file() else None
-    desired_owned = render_agy_agents_md(env.bin_path)
-    if existing_md is None or OWNED_MD_MARKER in existing_md:
-        new_md = desired_owned
-    else:
-        body_without_marker = desired_owned.replace(OWNED_MD_MARKER + "\n", "", 1)
-        new_md = _upsert_md_managed_block(existing_md, body_without_marker)
+    new_md = _upsert_md_managed_block(
+        existing_md,
+        render_agy_block(env.bin_path),
+        legacy_rules=_AGY_LEGACY_RULES,
+    )
     _, m1 = _write_if_changed(agy_md, new_md, env, dry_run, "agy global AGENTS.md")
     msgs.append(m1)
 
@@ -814,6 +970,41 @@ def _remove_owned_file(path: Path, marker: str, dry_run: bool, label: str) -> st
     return f"removed: {label} ({path})"
 
 
+def _uninstall_md_managed_block(
+    path: Path,
+    env: HarnessEnv,
+    dry_run: bool,
+    label: str,
+    legacy_rules: tuple[_LegacyMdRule, ...] = (),
+) -> str | None:
+    if not path.is_file():
+        return None
+    old = path.read_text(encoding="utf-8")
+    if MD_BEGIN in old and MD_END in old:
+        cleaned = _remove_md_managed_block(old)
+    elif legacy_rules:
+        lines = old.splitlines()
+        span = _find_legacy_md_section(lines, legacy_rules)
+        if span is None:
+            return None
+        start_idx, end_idx = span
+        before = "\n".join(lines[:start_idx]).rstrip()
+        after = "\n".join(lines[end_idx:]).lstrip()
+        parts = [p for p in (before, after) if p]
+        cleaned = ("\n\n".join(parts) + "\n") if parts else ""
+    else:
+        return None
+
+    if not cleaned:
+        if dry_run:
+            return f"would remove: {label} ({path})"
+        path.unlink()
+        return f"removed: {label} ({path})"
+
+    _, msg = _write_if_changed(path, cleaned, env, dry_run, label)
+    return msg
+
+
 def uninstall_harnesses(
     harnesses: list[str],
     env: HarnessEnv | None = None,
@@ -825,6 +1016,15 @@ def uninstall_harnesses(
 
     for name in harnesses:
         if name == "codex":
+            # AGENTS.md managed block (preserve all user settings)
+            m_md = _uninstall_md_managed_block(
+                env.home / ".codex" / "AGENTS.md",
+                env,
+                dry_run,
+                "Codex global AGENTS.md",
+            )
+            if m_md:
+                msgs.append(m_md)
             # hooks.json
             hooks_path = env.home / ".codex" / "hooks.json"
             if hooks_path.is_file():
@@ -889,13 +1089,15 @@ def uninstall_harnesses(
 
         elif name == "agy":
             agy_md = env.home / ".gemini" / "config" / "AGENTS.md"
-            if agy_md.is_file():
-                old = agy_md.read_text(encoding="utf-8")
-                if OWNED_MD_MARKER in old:
-                    msgs.append(_remove_owned_file(agy_md, OWNED_MD_MARKER, dry_run, "agy global AGENTS.md"))
-                elif MD_BEGIN in old:
-                    _, m = _write_if_changed(agy_md, _remove_md_managed_block(old), env, dry_run, "agy global AGENTS.md")
-                    msgs.append(m)
+            m_md = _uninstall_md_managed_block(
+                agy_md,
+                env,
+                dry_run,
+                "agy global AGENTS.md",
+                legacy_rules=_AGY_LEGACY_RULES[:1],
+            )
+            if m_md:
+                msgs.append(m_md)
             hooks_path = env.home / ".gemini" / "config" / "hooks.json"
             if hooks_path.is_file():
                 data, err = _read_json_object(hooks_path)
@@ -913,8 +1115,29 @@ def uninstall_harnesses(
             else:
                 msgs.append(m)
 
-        elif name in ("claude", "opencode"):
-            msgs.append(f"note: {name} uses canonical store natively; no bridge files removed")
+        elif name == "opencode":
+            m_md = _uninstall_md_managed_block(
+                env.home / ".config" / "opencode" / "AGENTS.md",
+                env,
+                dry_run,
+                "OpenCode global AGENTS.md",
+            )
+            if m_md:
+                msgs.append(m_md)
+            msgs.append("note: opencode uses canonical store natively; plugin config left intact")
+
+        elif name == "claude":
+            msgs.append("note: claude uses canonical store natively; no bridge files removed")
+
+    if set(ALL_HARNESSES).issubset(set(harnesses)):
+        m_shared = _uninstall_md_managed_block(
+            env.home / ".agents" / "AGENTS.md",
+            env,
+            dry_run,
+            "shared AGENTS.md",
+        )
+        if m_shared:
+            msgs.append(m_shared)
 
     return (1 if errs else 0), msgs, errs
 
@@ -983,11 +1206,24 @@ def inspect_harnesses(core: Any, root: Path, env: HarnessEnv | None = None) -> d
     env = env or HarnessEnv()
     home = env.home
 
-    shared_agents = (home / ".agents" / "AGENTS.md").is_file()
+    shared_agents_path = home / ".agents" / "AGENTS.md"
+    shared_agents_exists = shared_agents_path.is_file()
+    shared_agents = shared_agents_exists and "agent-memory" in shared_agents_path.read_text(
+        encoding="utf-8", errors="replace"
+    )
 
     # 1. Claude Code
     claude_md = home / ".claude" / "CLAUDE.md"
     claude_instr = claude_md.is_file() and "@~/.agents/AGENTS.md" in claude_md.read_text(encoding="utf-8", errors="replace")
+    claude_details: list[str] = []
+    if not claude_instr:
+        claude_details.append("~/.claude/CLAUDE.md missing @~/.agents/AGENTS.md")
+    if not shared_agents:
+        claude_details.append(
+            "~/.agents/AGENTS.md missing agent-memory instructions"
+            if shared_agents_exists
+            else "~/.agents/AGENTS.md missing"
+        )
     claude_info = {
         "harness": "claude",
         "binary": _binary_path("claude", env),
@@ -997,7 +1233,7 @@ def inspect_harnesses(core: Any, root: Path, env: HarnessEnv | None = None) -> d
         "mcp_or_native_tools": True,
         "native_store_conflict": False,
         "mode": "canonical (native auto-memory)",
-        "details": [] if (claude_instr and shared_agents) else ["~/.claude/CLAUDE.md missing @~/.agents/AGENTS.md"],
+        "details": claude_details,
     }
 
     # 2. OpenCode
@@ -1089,7 +1325,11 @@ def inspect_harnesses(core: Any, root: Path, env: HarnessEnv | None = None) -> d
     if omp_mcp_err:
         omp_details.append(omp_mcp_err)
     if not shared_agents:
-        omp_details.append("~/.agents/AGENTS.md missing")
+        omp_details.append(
+            "~/.agents/AGENTS.md missing agent-memory instructions"
+            if shared_agents_exists
+            else "~/.agents/AGENTS.md missing"
+        )
     if not omp_ext_ok:
         omp_details.append("~/.omp/agent/extensions/agent-memory.ts missing")
     if not omp_mcp:

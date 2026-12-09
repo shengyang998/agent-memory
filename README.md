@@ -7,11 +7,11 @@ Supported harnesses:
 | Harness | Auto-inject at session start | Global rules / steering | Read / write tools |
 | --- | --- | --- | --- |
 | **Claude Code** (`claude`) | Native (`MEMORY.md`) | `~/.claude/CLAUDE.md` (`@~/.agents/AGENTS.md`) | Native auto-memory |
-| **OpenCode** (`opencode`) | `opencode-claude-memory` plugin | `~/.config/opencode/AGENTS.md` | Native plugin tools |
+| **OpenCode** (`opencode`) | `opencode-claude-memory` plugin | `~/.config/opencode/AGENTS.md` (managed block) | Native plugin tools |
 | **Codex CLI** (`codex`) | `~/.codex/hooks.json` (`SessionStart`) | `~/.codex/AGENTS.md` (managed block) | `agent_memory` MCP server + CLI |
-| **Oh My Pi** (`omp`) | `~/.omp/agent/extensions/agent-memory.ts` | `~/.agents/AGENTS.md` | `agent-memory` MCP server + CLI |
+| **Oh My Pi** (`omp`) | `~/.omp/agent/extensions/agent-memory.ts` | `~/.agents/AGENTS.md` (managed block) | `agent-memory` MCP server + CLI |
 | **Kiro CLI** (`kiro`) | `~/.kiro/hooks/agent-memory.json` (`SessionStart`) | `~/.kiro/steering/agent-memory.md` | `agent-memory` MCP server + CLI |
-| **Antigravity** (`agy`) | `~/.gemini/config/hooks.json` (`SessionStart`) | `~/.gemini/config/AGENTS.md` | `agent-memory` MCP server + CLI |
+| **Antigravity** (`agy`) | `~/.gemini/config/hooks.json` (`SessionStart`) | `~/.gemini/config/AGENTS.md` (managed block) | `agent-memory` MCP server + CLI |
 
 ## How it works
 
@@ -60,7 +60,7 @@ agent-memory install
 agent-memory install --harness claude,codex,opencode
 ```
 
-Existing config files are backed up once before modification (`*.bak.pre-agent-memory-install-YYYYMMDD`), and user preambles or sibling MCP servers are preserved.
+Existing config files are backed up once before modification (`*.bak.pre-agent-memory-install-YYYYMMDD`). User settings in `AGENTS.md` files (`~/.agents/AGENTS.md`, `~/.config/opencode/AGENTS.md`, `~/.codex/AGENTS.md`, `~/.gemini/config/AGENTS.md`), `CLAUDE.md`, hooks, and sibling MCP servers are always preserved — `agent-memory` only manages its own delimited block (`<!-- BEGIN agent-memory managed -->` … `<!-- END agent-memory managed -->`) rather than overwriting whole `AGENTS.md` files.
 
 Verify everything with:
 
