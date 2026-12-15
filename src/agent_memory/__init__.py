@@ -5,4 +5,4 @@ Codex, OpenCode, omp, kiro-cli, and agy via SessionStart hooks, a stdio MCP
 server, and atomic locked read/write helpers.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

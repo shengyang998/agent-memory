@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.agent-memory-extract</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/YOU/.local/bin/agent-memory</string>
+        <string>--root</string>
+        <string>/path/to/your/repo</string>
+        <string>extract</string>
+        <string>--since-hours</string>
+        <string>24</string>
+        <string>--auto-apply</string>
+        <string>low-risk</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/path/to/your/repo</string>
+    <key>StartInterval</key>
+    <integer>14400</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>/Users/YOU/Library/Logs/agent-memory-extract.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOU/Library/Logs/agent-memory-extract.log</string>
+</dict>
+</plist>

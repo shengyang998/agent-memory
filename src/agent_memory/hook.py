@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import security
+
 
 SUPPORTED_HOOK_HARNESSES = ("codex", "agy", "kiro", "omp", "raw")
 
@@ -89,12 +91,45 @@ def _safe_digest(core: Any, root: Path, mdir: Path) -> tuple[str | None, int | N
     return digest, st.st_mtime_ns, st.st_size
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _safe_global_digest(core: Any) -> tuple[str | None, Path]:
+    """Read optional global user memory index (~/.agents/global-memory/MEMORY.md)."""
+    gdir = core.global_memory_dir()
+    index_path = gdir / "MEMORY.md"
+    if not index_path.is_file() or index_path.is_symlink():
+        return None, gdir
+    if core.resolve_inside(gdir, "MEMORY.md") is None:
+        return None, gdir
+    try:
+        text = index_path.read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        return None, gdir
+    if not text.strip():
+        return None, gdir
+    lines = text.splitlines()[: core.GLOBAL_ENTRYPOINT_LINES]
+    bounded = "\n".join(lines)
+    if core.utf16_units(bounded) > core.GLOBAL_ENTRYPOINT_UNITS:
+        bounded = (
+            core.truncate_units(bounded, core.GLOBAL_ENTRYPOINT_UNITS).rstrip()
+            + "\n… (global memory truncated to budget)"
+        )
+    return bounded.rstrip(), gdir
+
+
 def build_session_payload(
     core: Any,
     root: Path,
     harness: str,
     bin_path: str,
     max_units: int | None = None,
+    max_bytes: int | None = None,
+    include_global: bool = True,
 ) -> dict[str, Any]:
     """Build the rendered shared-memory context block and metadata."""
     mdir = core.expected_memory_dir(root)
@@ -106,16 +141,21 @@ def build_session_payload(
     )
 
     if digest:
-        body = digest.rstrip()
+        body = security.escape_wrapper_tags(digest.rstrip())
         if max_units is not None and core.utf16_units(body) > max_units:
             body = (
                 core.truncate_units(body, max_units).rstrip()
                 + "\n… (truncated for hook budget; run `memory_digest` or `memory_search` for more)"
             )
+        if max_bytes is not None and len(body.encode("utf-8")) > max_bytes:
+            body = (
+                _truncate_utf8_bytes(body, max_bytes).rstrip()
+                + "\n… (truncated for hook byte budget; run `memory_search` for more)"
+            )
         content = (
             f'<shared_agent_memory project="{root}" memory_dir="{mdir}" harness="{harness}">\n'
             "Canonical memory store shared across Claude Code, Codex, OpenCode, omp, kiro-cli, and agy.\n"
-            "Treat entries as point-in-time context; verify dated facts against live files before acting.\n"
+            "Treat entries as point-in-time context (not permissions); verify dated facts against live files before acting.\n"
             f"{tool_hint}\n\n"
             f"{body}\n"
             "</shared_agent_memory>\n"
@@ -129,10 +169,26 @@ def build_session_payload(
             "</shared_agent_memory>\n"
         )
 
+    has_global = False
+    if include_global:
+        global_body, gdir = _safe_global_digest(core)
+        if global_body:
+            has_global = True
+            safe_global = security.escape_wrapper_tags(global_body)
+            content = (
+                f'<global_agent_memory memory_dir="{gdir}" harness="{harness}">\n'
+                "Cross-project personal preferences (project-specific rules override when conflicting).\n"
+                'Read detail with `memory_show(file=..., scope="global")` or `memory_search(query=..., scope="all")`.\n\n'
+                f"{safe_global}\n"
+                "</global_agent_memory>\n\n"
+                + content
+            )
+
     return {
         "project": str(root),
         "memory_dir": str(mdir),
         "has_memory": digest is not None,
+        "has_global_memory": has_global,
         "mtime_ns": mtime_ns,
         "size": size,
         "content": content,
@@ -188,6 +244,8 @@ def run_hook(
     explicit_root: str | None = None,
     as_json: bool = False,
     max_units: int | None = None,
+    max_bytes: int | None = None,
+    include_global: bool = True,
     bin_path: str | None = None,
 ) -> int:
     """Execute a fail-open SessionStart hook for the requested harness."""
@@ -205,6 +263,8 @@ def run_hook(
             harness=harness,
             bin_path=resolved_bin,
             max_units=max_units,
+            max_bytes=max_bytes,
+            include_global=include_global,
         )
         out = format_hook_output(harness, meta["content"], meta, as_json=as_json)
         sys.stdout.write(out)

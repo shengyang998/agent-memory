@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import search as search_mod
+
 
 SERVER_NAME = "agent-memory"
 from . import __version__ as SERVER_VERSION
@@ -58,7 +60,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "memory_digest",
         "description": (
             "Read the compact, bounded shared memory digest (MEMORY.md index prioritized by "
-            "user/feedback rules + newest project notes) for a project."
+            "pinned rules + newest project notes) for a project or global user profile."
         ),
         "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
@@ -67,7 +69,12 @@ TOOLS: list[dict[str, Any]] = [
                 "root": {
                     "type": "string",
                     "description": "Absolute path inside the project (defaults to server cwd).",
-                }
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["project", "global", "all"],
+                    "description": "Which memory store to inspect (default: project).",
+                },
             },
             "additionalProperties": False,
         },
@@ -75,8 +82,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "memory_search",
         "description": (
-            "Search the entire shared memory store for a project, including MEMORY-archive.md "
-            "and cold .md.off bodies that plugins do not scan automatically."
+            "Search the shared memory store (project + optional global profile, including "
+            "MEMORY-archive.md and cold .md.off bodies). Defaults to topic-deduped BM25 ranked "
+            "search with optional bilingual semantic fallback; set mode='lines' for raw grep."
         ),
         "annotations": READ_ONLY_ANNOTATIONS,
         "inputSchema": {
@@ -84,15 +92,29 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Case-insensitive search substring.",
+                    "description": "Search query (English, Chinese, or mixed keywords).",
                 },
                 "root": {
                     "type": "string",
                     "description": "Absolute path inside the project (defaults to server cwd).",
                 },
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "project", "global"],
+                    "description": "Which store(s) to search (default: all).",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["ranked", "lines"],
+                    "description": "Topic-ranked BM25 search (default) or raw line grep.",
+                },
+                "semantic": {
+                    "type": "boolean",
+                    "description": "Enable LLM cross-lingual expansion when configured (default: true for weak lexical hits).",
+                },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of matching lines to return (default 100, max 200).",
+                    "description": "Maximum number of results to return (default 20 for ranked, 100 for lines; max 200).",
                     "minimum": 1,
                     "maximum": 200,
                 },
@@ -104,7 +126,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "memory_show",
         "description": (
-            "Read one memory topic file from the project's shared memory store. "
+            "Read one memory topic file from the project or global shared memory store. "
             "Automatically falls back to <file>.off for cold-archived topics."
         ),
         "annotations": READ_ONLY_ANNOTATIONS,
@@ -114,6 +136,11 @@ TOOLS: list[dict[str, Any]] = [
                 "file": {
                     "type": "string",
                     "description": "Relative memory filename ending in .md or .md.off (e.g. feedback_style.md).",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["project", "global"],
+                    "description": "Store to read from (default: project).",
                 },
                 "root": {
                     "type": "string",
@@ -128,8 +155,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "memory_save",
         "description": (
             "Atomically write or update a topic file and its single-line MEMORY.md index pointer "
-            "under the shared file lock. Use this to save durable user preferences, feedback, "
-            "project facts, or references so every harness immediately shares them."
+            "under the shared file lock with security validation. Use scope='project' (default) "
+            "or scope='global' for cross-project personal preferences."
         ),
         "annotations": WRITE_ANNOTATIONS,
         "inputSchema": {
@@ -166,6 +193,24 @@ TOOLS: list[dict[str, Any]] = [
                         "Optional single-line provenance, e.g. 'file:path', 'commit:sha', "
                         "'url:https://...', 'session:id', or 'owner:explicit'."
                     ),
+                },
+                "aliases": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional bilingual search aliases/keywords stored in frontmatter.",
+                },
+                "pinned": {
+                    "type": "boolean",
+                    "description": "Explicitly pin or unpin this topic from startup injection.",
+                },
+                "absorbed_into": {
+                    "type": "string",
+                    "description": "Optional domain hub filename (e.g. hub_ios.md) that absorbs this leaf topic.",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["project", "global"],
+                    "description": "Target store (default: project). Writing to 'all' is forbidden.",
                 },
                 "root": {
                     "type": "string",
@@ -257,64 +302,80 @@ def dispatch_tool(
         )
 
     if name == "memory_digest":
-        mdir = core.expected_memory_dir(root)
-        data, text, error = core.read_index(root)
-        if error:
-            if not (mdir / "MEMORY.md").exists():
-                return _text_result(
-                    f"No MEMORY.md yet for project {root} (canonical dir: {mdir}). "
-                    "Use memory_save to record the first shared memory."
-                )
-            return _text_result(error, is_error=True)
-        try:
-            digest = core.build_digest(root, mdir, text)
-        except Exception as exc:
-            return _text_result(f"failed to build digest: {exc}", is_error=True)
-        return _text_result(digest)
+        scope = args.get("scope", "project")
+        if scope not in {"project", "global", "all"}:
+            return _text_result("scope must be 'project', 'global', or 'all'", is_error=True)
+        chunks: list[str] = []
+        if scope in {"global", "all"}:
+            gdir = core.global_memory_dir()
+            gdata, gtext, gerr = core.read_index_dir(gdir)
+            if not gerr and gtext:
+                chunks.append(f"# Global user memory ({gdir / 'MEMORY.md'})\n\n{gtext.strip()}")
+            elif scope == "global":
+                return _text_result(f"No global MEMORY.md yet (dir: {gdir}).")
+        if scope in {"project", "all"}:
+            mdir = core.expected_memory_dir(root)
+            data, text, error = core.read_index(root)
+            if error:
+                if not (mdir / "MEMORY.md").exists():
+                    chunks.append(
+                        f"No MEMORY.md yet for project {root} (canonical dir: {mdir}). "
+                        "Use memory_save to record the first shared memory."
+                    )
+                else:
+                    return _text_result(error, is_error=True)
+            else:
+                try:
+                    chunks.append(core.build_digest(root, mdir, text))
+                except Exception as exc:
+                    return _text_result(f"failed to build digest: {exc}", is_error=True)
+        return _text_result("\n\n---\n\n".join(chunks))
 
     if name == "memory_search":
         query = args.get("query")
         if not isinstance(query, str) or not query.strip():
             return _text_result("query must be a non-empty string", is_error=True)
-        limit = args.get("limit", 100)
+        scope = args.get("scope", "all")
+        if scope not in {"all", "project", "global"}:
+            return _text_result("scope must be 'all', 'project', or 'global'", is_error=True)
+        mode = args.get("mode", "ranked")
+        if mode not in {"ranked", "lines"}:
+            return _text_result("mode must be 'ranked' or 'lines'", is_error=True)
+        default_limit = 20 if mode == "ranked" else 100
+        limit = args.get("limit", default_limit)
         if not isinstance(limit, int) or limit < 1:
-            limit = 100
+            limit = default_limit
         limit = min(limit, 200)
 
-        mdir = core.expected_memory_dir(root)
-        if not mdir.is_dir():
-            return _text_result(f"memory directory not found: {mdir} (no memories yet)")
-        needle = query.casefold()
-        hits: list[str] = []
-        paths = list(mdir.rglob("*.md")) + list(mdir.rglob("*.md.off"))
-        truncated = False
-        for path in sorted(paths):
-            if not path.is_file() or path.is_symlink():
-                continue
-            try:
-                rel = str(path.relative_to(mdir))
-                for number, line in enumerate(
-                    path.read_text(encoding="utf-8", errors="replace").splitlines(), 1
-                ):
-                    if needle in line.casefold():
-                        hits.append(f"{rel}:{number}: {line.strip()[:300]}")
-                        if len(hits) >= limit:
-                            truncated = True
-                            break
-            except OSError:
-                continue
-            if truncated:
-                break
-        if not hits:
-            return _text_result(f"No matches for {query!r} in {mdir}")
-        footer = f"\n… truncated at {limit} matches; narrow query." if truncated else ""
-        return _text_result(f"Project: {root}\nMemory dir: {mdir}\n\n" + "\n".join(hits) + footer)
+        if mode == "lines":
+            res = search_mod.search_lines(root, query, scope=scope, limit=limit)
+            hits = res["hits"]
+            if not hits:
+                return _text_result(f"No matches for {query!r} (scope={scope})")
+            footer = f"\n… truncated at {limit} matches; narrow query." if res["truncated"] else ""
+            return _text_result(f"Project: {root}\nScope: {scope}\n\n" + "\n".join(hits) + footer)
+
+        semantic_flag = bool(args.get("semantic", False))
+        # When semantic is omitted, allow automatic fallback if a search runner is configured.
+        auto_runner = None if args.get("semantic") is False else search_mod.get_runner("search")
+        payload = search_mod.search_ranked(
+            root,
+            query,
+            scope=scope,
+            limit=limit,
+            semantic=semantic_flag,
+            runner=auto_runner,
+        )
+        return _text_result(search_mod.format_ranked_results(payload))
 
     if name == "memory_show":
         file_name = args.get("file")
         if not isinstance(file_name, str) or not file_name.strip():
             return _text_result("file must be a non-empty string", is_error=True)
-        rc, out, err = _capture_call(core.cmd_show, root, file_name.strip())
+        scope = args.get("scope", "project")
+        if scope not in {"project", "global"}:
+            return _text_result("scope must be 'project' or 'global'", is_error=True)
+        rc, out, err = _capture_call(core.cmd_show, root, file_name.strip(), scope=scope)
         if rc != 0:
             return _text_result((err or out or f"failed with exit code {rc}").strip(), is_error=True)
         return _text_result(out)
@@ -330,6 +391,20 @@ def dispatch_tool(
         source = args.get("source")
         if source is not None and not isinstance(source, str):
             return _text_result("source must be a string", is_error=True)
+        aliases = args.get("aliases")
+        if aliases is not None and not (
+            isinstance(aliases, list) and all(isinstance(x, str) for x in aliases)
+        ):
+            return _text_result("aliases must be a list of strings", is_error=True)
+        pinned = args.get("pinned")
+        if pinned is not None and not isinstance(pinned, bool):
+            return _text_result("pinned must be a boolean", is_error=True)
+        absorbed_into = args.get("absorbed_into")
+        if absorbed_into is not None and not isinstance(absorbed_into, str):
+            return _text_result("absorbed_into must be a string", is_error=True)
+        scope = args.get("scope", "project")
+        if scope not in {"project", "global"}:
+            return _text_result("scope must be 'project' or 'global'", is_error=True)
 
         rc, out, err = _capture_call(
             core.cmd_save,
@@ -341,11 +416,15 @@ def dispatch_tool(
             title,
             args["content"],
             source,
+            aliases=aliases,
+            pinned=pinned,
+            absorbed_into=absorbed_into,
+            scope=scope,
         )
         combined = "\n".join(part.strip() for part in (out, err) if part.strip())
         if rc != 0:
             return _text_result(combined or f"save failed with exit code {rc}", is_error=True)
-        return _text_result(combined or f"saved {args['file']} in {core.expected_memory_dir(root)}")
+        return _text_result(combined or f"saved {args['file']} in {core.resolve_store_dir(root, scope)}")
 
     if name == "memory_check":
         mdir = core.expected_memory_dir(root)

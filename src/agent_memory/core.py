@@ -43,7 +43,11 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections import Counter
 from pathlib import Path
+from typing import Any
+
+from . import security
 
 try:
     import yaml
@@ -53,6 +57,8 @@ except ImportError:  # pragma: no cover - macOS system Python ships PyYAML
 ENTRYPOINT_LINES = 200
 ENTRYPOINT_UNITS = 25_000
 COMPACT_TARGET_UNITS = 20_000
+GLOBAL_ENTRYPOINT_LINES = 40
+GLOBAL_ENTRYPOINT_UNITS = 4_000
 COMPACT_HOOK_CHARS = 90
 SOURCE_MAX_CHARS = 500
 MAX_MEMORY_FILES = 200
@@ -61,6 +67,13 @@ DIGEST_UNITS = 25_000
 MAX_SANITIZED_LENGTH = 200
 MAX_HOOK_CHARS = 200
 FRONTMATTER_MAX_LINES = 30
+SECTION_BY_KIND = {
+    "user": "## User",
+    "feedback": "## Feedback",
+    "project": "## Project",
+    "reference": "## Reference",
+}
+CANONICAL_SECTION_ORDER = ("## User", "## Feedback", "## Project", "## Reference")
 JS_WS = "\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 JS_WS_START = re.compile("^[" + JS_WS + "]+")
 JS_WS_END = re.compile("[" + JS_WS + "]+$")
@@ -200,6 +213,18 @@ def expected_memory_dir(root: Path) -> Path:
     return claude_config_dir() / "projects" / sanitize_path(str(root)) / "memory"
 
 
+def global_memory_dir() -> Path:
+    return shared_home() / "global-memory"
+
+
+def resolve_store_dir(root: Path, scope: str = "project") -> Path:
+    if scope == "global":
+        return global_memory_dir()
+    if scope == "project":
+        return expected_memory_dir(root)
+    raise ValueError(f"unsupported memory scope: {scope}")
+
+
 def guard_overrides(root: Path) -> None:
     """Refuse configurations the shared file-level protocol cannot mirror."""
     if os.environ.get("CLAUDE_CODE_PROJECT_DIR_NAME", "").strip():
@@ -275,8 +300,7 @@ def catalog_records(text: str) -> tuple[list[str], list[str]]:
     return cleaned, errors
 
 
-def read_index(root: Path) -> tuple[bytes | None, str | None, str | None]:
-    mdir = expected_memory_dir(root)
+def read_index_dir(mdir: Path) -> tuple[bytes | None, str | None, str | None]:
     path = mdir / "MEMORY.md"
     if path.is_symlink():
         return None, None, f"MEMORY.md is a symlink; catalogs must be regular files: {path}"
@@ -292,6 +316,10 @@ def read_index(root: Path) -> tuple[bytes | None, str | None, str | None]:
         return data, data.decode("utf-8"), None
     except UnicodeDecodeError as exc:
         return data, None, f"invalid UTF-8 in {path}: {exc}"
+
+
+def read_index(root: Path, scope: str = "project") -> tuple[bytes | None, str | None, str | None]:
+    return read_index_dir(resolve_store_dir(root, scope))
 
 
 def parse_pointer(line: str) -> dict | None:
@@ -429,7 +457,30 @@ def looks_like_header(text: str) -> bool:
     return JS_WS_START.sub("", text).startswith("---")
 
 
-def frontmatter_fields(path: Path) -> dict[str, str]:
+def _stringify_date_or_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (datetime.datetime, datetime.date)):
+        return value.isoformat()
+    return None
+
+
+def _parse_aliases_value(value: Any) -> list[str]:
+    if isinstance(value, list):
+        out: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                cleaned = " ".join(item.split())
+                if cleaned:
+                    out.append(cleaned)
+        return out
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    return []
+
+
+def frontmatter_meta(path: Path) -> dict[str, Any]:
+    """Parse structured frontmatter metadata, preserving YAML dates, nested fields, aliases, and pinning."""
     try:
         text = read_topic(path)
     except (OSError, UnicodeDecodeError):
@@ -444,28 +495,122 @@ def frontmatter_fields(path: Path) -> dict[str, str]:
         except Exception:
             data = None
         if isinstance(data, dict):
-            fields: dict[str, str] = {}
-            for key in ("name", "description", "source", "modified"):
+            meta: dict[str, Any] = {}
+            for key in ("name", "description", "source", "absorbed_into", "superseded_by"):
                 value = data.get(key)
                 if isinstance(value, str):
-                    fields[key] = value
+                    meta[key] = value
+            mod = _stringify_date_or_str(data.get("modified"))
+            if mod:
+                meta["modified"] = mod
+            if isinstance(data.get("pinned"), bool):
+                meta["pinned"] = data["pinned"]
+            aliases = _parse_aliases_value(data.get("aliases"))
+            if aliases:
+                meta["aliases"] = aliases
+            if isinstance(data.get("originSessionId"), str) and data["originSessionId"].strip():
+                meta["originSessionId"] = data["originSessionId"].strip()
+            if isinstance(data.get("origin"), str) and data["origin"].strip():
+                meta["origin"] = data["origin"].strip()
             metadata = data.get("metadata")
-            if isinstance(metadata, dict) and isinstance(metadata.get("type"), str):
-                fields["type"] = metadata["type"]
-            elif isinstance(data.get("type"), str):
-                fields["type"] = data["type"]
-            if isinstance(metadata, dict) and isinstance(metadata.get("modified"), str):
-                fields["modified"] = metadata["modified"]
-            return fields
-    fields = {}
+            if isinstance(metadata, dict):
+                if isinstance(metadata.get("type"), str):
+                    meta["type"] = metadata["type"]
+                m_mod = _stringify_date_or_str(metadata.get("modified"))
+                if m_mod:
+                    meta["modified"] = m_mod
+                if isinstance(metadata.get("originSessionId"), str) and metadata["originSessionId"].strip():
+                    meta["originSessionId"] = metadata["originSessionId"].strip()
+                if isinstance(metadata.get("origin"), str) and metadata["origin"].strip():
+                    meta["origin"] = metadata["origin"].strip()
+                if "pinned" not in meta and isinstance(metadata.get("pinned"), bool):
+                    meta["pinned"] = metadata["pinned"]
+                if "absorbed_into" not in meta and isinstance(metadata.get("absorbed_into"), str):
+                    meta["absorbed_into"] = metadata["absorbed_into"]
+                if "superseded_by" not in meta and isinstance(metadata.get("superseded_by"), str):
+                    meta["superseded_by"] = metadata["superseded_by"]
+                if "aliases" not in meta:
+                    m_aliases = _parse_aliases_value(metadata.get("aliases"))
+                    if m_aliases:
+                        meta["aliases"] = m_aliases
+            if "type" not in meta and isinstance(data.get("type"), str):
+                meta["type"] = data["type"]
+            return meta
+
+    meta = {}
     for line in front.split("\n"):
         match = re.match(r"^([A-Za-z_-]+):\s*(.*)$", line)
         if match:
-            fields[match.group(1)] = match.group(2).strip().strip("'\"")
-        match = re.match(r"^[ \t]+type:\s*([A-Za-z-]+)\s*$", line)
-        if match:
-            fields["type"] = match.group(1)
-    return fields
+            k, v = match.group(1), match.group(2).strip().strip("'\"")
+            if k == "pinned":
+                if v.lower() == "true":
+                    meta["pinned"] = True
+                elif v.lower() == "false":
+                    meta["pinned"] = False
+            elif k == "aliases":
+                parsed = _parse_aliases_value(v)
+                if parsed:
+                    meta["aliases"] = parsed
+            elif v:
+                meta[k] = v
+        nested = re.match(r"^[ \t]+([A-Za-z_-]+):\s*(.+?)\s*$", line)
+        if nested:
+            nk, nv = nested.group(1), nested.group(2).strip().strip("'\"")
+            if nk in {"type", "modified", "originSessionId", "origin", "absorbed_into", "superseded_by"} and nv:
+                meta[nk] = nv
+    return meta
+
+
+def frontmatter_fields(path: Path) -> dict[str, str]:
+    meta = frontmatter_meta(path)
+    out: dict[str, str] = {}
+    for key in ("name", "description", "source", "modified", "type", "originSessionId", "absorbed_into", "superseded_by"):
+        val = meta.get(key)
+        if isinstance(val, str):
+            out[key] = val
+    return out
+
+
+def has_valid_hub(mdir: Path, meta: dict[str, Any]) -> bool:
+    hub = meta.get("absorbed_into")
+    if not isinstance(hub, str) or not hub.strip():
+        return False
+    hub_name = os.path.normpath(hub.strip())
+    if not valid_memory_name(hub_name):
+        return False
+    hub_path = resolve_inside(mdir, hub_name)
+    return hub_path is not None and hub_path.is_file()
+
+
+def is_pinned(mdir: Path, target: str) -> bool:
+    """Decide whether a topic is pinned to startup injection.
+
+    Priority: explicit `pinned` bool > valid `absorbed_into` hub > type default (`user`/`feedback`).
+    """
+    path = resolve_inside(mdir, target)
+    if path is None or not path.is_file():
+        return False
+    meta = frontmatter_meta(path)
+    if isinstance(meta.get("pinned"), bool):
+        return meta["pinned"]
+    if has_valid_hub(mdir, meta):
+        return False
+    kind = (meta.get("type") or "").lower()
+    return kind in {"user", "feedback"}
+
+
+def is_cold_eligible(mdir: Path, target: str) -> bool:
+    """Decide whether an archived topic may move to cold `.md.off` storage."""
+    path = resolve_inside(mdir, target)
+    if path is None or not path.is_file():
+        return False
+    meta = frontmatter_meta(path)
+    if meta.get("pinned") is True:
+        return False
+    kind = (meta.get("type") or "").lower()
+    if kind in {"project", "reference"}:
+        return True
+    return has_valid_hub(mdir, meta)
 
 
 # --------------------------------------------------------------- digest
@@ -525,8 +670,7 @@ def build_digest(root: Path, mdir: Path, text: str) -> str:
                     continue
                 if store_relative(mdir, pointer["target"]) == "MEMORY-archive.md":
                     continue
-                kind = topic_type(mdir, pointer["target"])
-                if kind in {"user", "feedback"}:
+                if is_pinned(mdir, pointer["target"]):
                     pinned.append(("pointer", pointer))
                 else:
                     project.append(pointer)
@@ -536,7 +680,12 @@ def build_digest(root: Path, mdir: Path, text: str) -> str:
             for line in section["lines"]:
                 pointer = parse_pointer(line)
                 if pointer is not None:
-                    pinned.append(("pointer", pointer))
+                    if store_relative(mdir, pointer["target"]) == "MEMORY-archive.md":
+                        continue
+                    if is_pinned(mdir, pointer["target"]):
+                        pinned.append(("pointer", pointer))
+                    else:
+                        project.append(pointer)
                 elif line.strip():
                     pinned.append(("raw", line.rstrip()))
 
@@ -709,7 +858,7 @@ def compute_health(root: Path, mdir: Path, data: bytes, text: str) -> dict:
             reverse=True,
         )
         for relative in ordered[MAX_MEMORY_FILES - 1 :]:
-            if topic_type(mdir, relative) in {"user", "feedback"}:
+            if is_pinned(mdir, relative):
                 pinned_outside_scan += 1
     cold_files: list[str] = []
     if mdir.is_dir():
@@ -721,6 +870,21 @@ def compute_health(root: Path, mdir: Path, data: bytes, text: str) -> dict:
             except ValueError:
                 continue
     cold_unlisted = sorted(relative for relative in cold_files if relative not in archive_text)
+    hot_set = set(all_files)
+    cold_collisions = sorted(
+        cf[:-4] for cf in cold_files if cf.endswith(".off") and cf[:-4] in hot_set
+    )
+    security_issues = security.scan_store(mdir, include_cold=False)
+
+    pinned_entries = 0
+    pinned_units = 0
+    for pointer in index_pointers:
+        if store_relative(mdir, pointer["target"]) == "MEMORY-archive.md":
+            continue
+        if is_pinned(mdir, pointer["target"]):
+            pinned_entries += 1
+            pinned_units += utf16_units(pointer["raw"] + "\n")
+
     warnings: list[str] = []
     if unindexed:
         warnings.append(f"{len(unindexed)} topic files are not indexed")
@@ -730,11 +894,23 @@ def compute_health(root: Path, mdir: Path, data: bytes, text: str) -> dict:
         )
     if pinned_outside_scan:
         warnings.append(
-            f"{pinned_outside_scan} user/feedback topics may fall outside the OpenCode scan"
+            f"{pinned_outside_scan} pinned topics may fall outside the OpenCode scan"
         )
     if cold_unlisted:
         warnings.append(
             f"{len(cold_unlisted)} cold files are not listed in MEMORY-archive.md"
+        )
+    if cold_collisions:
+        warnings.append(
+            f"{len(cold_collisions)} topics exist in both hot .md and cold .md.off"
+        )
+    if security_issues:
+        warnings.append(
+            f"{len(security_issues)} memory files triggered security scan findings"
+        )
+    if pinned_units > int(COMPACT_TARGET_UNITS * 0.7):
+        warnings.append(
+            f"pinned startup entries use {pinned_units} UTF-16 units (>70% of {COMPACT_TARGET_UNITS} compact target)"
         )
 
     units = utf16_units(text)
@@ -746,6 +922,8 @@ def compute_health(root: Path, mdir: Path, data: bytes, text: str) -> dict:
         and not unindexed
         and not invalid
         and not cold_unlisted
+        and not cold_collisions
+        and not security_issues
     )
     return {
         "ok": ok,
@@ -761,6 +939,8 @@ def compute_health(root: Path, mdir: Path, data: bytes, text: str) -> dict:
             "line_limit": ENTRYPOINT_LINES,
             "unit_limit": ENTRYPOINT_UNITS,
             "over_claude_load_limit": len(lines) > ENTRYPOINT_LINES or units > ENTRYPOINT_UNITS,
+            "pinned_entries": pinned_entries,
+            "pinned_units": pinned_units,
             "sha256": hashlib.sha256(data).hexdigest(),
         },
         "links": {
@@ -780,7 +960,9 @@ def compute_health(root: Path, mdir: Path, data: bytes, text: str) -> dict:
             "unindexed": unindexed,
             "cold": len(cold_files),
             "cold_unlisted": cold_unlisted,
+            "cold_collisions": cold_collisions,
         },
+        "security": security_issues,
     }
 
 
@@ -833,27 +1015,40 @@ def write_health(root: Path, result: dict) -> Path:
 
 
 class Lock:
+    """Process-reentrant advisory flock protecting canonical memory writes."""
+
+    _depth: int = 0
+    _handle: Any = None
+
     def __enter__(self) -> None:
-        lf = lock_file()
-        lf.parent.mkdir(parents=True, exist_ok=True)
-        self.handle = open(lf, "a+")
-        fcntl.flock(self.handle, fcntl.LOCK_EX)
+        if Lock._depth == 0:
+            lf = lock_file()
+            lf.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(lf, "a+")
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            Lock._handle = handle
+        Lock._depth += 1
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        fcntl.flock(self.handle, fcntl.LOCK_UN)
-        self.handle.close()
+        Lock._depth = max(0, Lock._depth - 1)
+        if Lock._depth == 0 and Lock._handle is not None:
+            try:
+                fcntl.flock(Lock._handle, fcntl.LOCK_UN)
+            finally:
+                Lock._handle.close()
+                Lock._handle = None
 
 
 # -------------------------------------------------------------- commands
 
 
-def cmd_path(root: Path) -> int:
-    print(expected_memory_dir(root))
+def cmd_path(root: Path, scope: str = "project") -> int:
+    print(resolve_store_dir(root, scope))
     return 0
 
 
-def cmd_index(root: Path) -> int:
-    _, text, error = read_index(root)
+def cmd_index(root: Path, scope: str = "project") -> int:
+    _, text, error = read_index(root, scope=scope)
     if error:
         print(error, file=sys.stderr)
         return 1
@@ -861,9 +1056,9 @@ def cmd_index(root: Path) -> int:
     return 0
 
 
-def cmd_digest(root: Path) -> int:
-    mdir = expected_memory_dir(root)
-    data, text, error = read_index(root)
+def cmd_digest(root: Path, scope: str = "project") -> int:
+    mdir = resolve_store_dir(root, scope)
+    data, text, error = read_index_dir(mdir)
     if error:
         print(error, file=sys.stderr)
         return 1
@@ -874,7 +1069,9 @@ def cmd_digest(root: Path) -> int:
             f"duplicates={len(result['links']['duplicates'])} "
             f"malformed={len(result['links']['malformed'])} "
             f"invalid={len(result['links']['invalid'])} "
-            f"unindexed={len(result['files']['unindexed'])} error={result.get('error')}",
+            f"unindexed={len(result['files']['unindexed'])} "
+            f"security={len(result.get('security', []))} "
+            f"error={result.get('error')}",
             file=sys.stderr,
         )
         return 1
@@ -889,8 +1086,8 @@ def cmd_digest(root: Path) -> int:
     return 0
 
 
-def cmd_show(root: Path, name: str) -> int:
-    mdir = expected_memory_dir(root)
+def cmd_show(root: Path, name: str, scope: str = "project") -> int:
+    mdir = resolve_store_dir(root, scope)
     if not name.endswith((".md", ".md.off")):
         print("show only serves .md or .md.off files", file=sys.stderr)
         return 2
@@ -1224,6 +1421,30 @@ def valid_memory_name(name: str) -> bool:
     return True
 
 
+def _normalize_aliases(aliases: list[str] | str | None) -> list[str] | None:
+    if aliases is None:
+        return None
+    raw = [aliases] if isinstance(aliases, str) else list(aliases)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        for part in str(item).split(","):
+            val = " ".join(part.split())
+            if val and val.casefold() not in seen:
+                cleaned.append(val)
+                seen.add(val.casefold())
+    return cleaned
+
+
+def _remove_cold_archive_line(archive_text: str, cold_rel: str) -> str:
+    """Remove a `(cold: `<cold_rel>`)` entry from MEMORY-archive.md when reactivating a topic."""
+    token = f"(cold: `{cold_rel}`)"
+    lines = [line for line in archive_text.splitlines() if token not in line]
+    if not lines:
+        return ""
+    return "\n".join(lines) + "\n"
+
+
 def cmd_save(
     root: Path,
     file_name: str,
@@ -1233,6 +1454,12 @@ def cmd_save(
     title: str | None,
     content: str,
     source: str | None = None,
+    *,
+    aliases: list[str] | str | None = None,
+    pinned: bool | None = None,
+    absorbed_into: str | None = None,
+    scope: str = "project",
+    create_only: bool = False,
 ) -> int:
     file_name = os.path.normpath(file_name)
     if not valid_memory_name(file_name):
@@ -1240,6 +1467,9 @@ def cmd_save(
         return 2
     if kind not in {"user", "feedback", "project", "reference"}:
         print(f"invalid type: {kind}", file=sys.stderr)
+        return 2
+    if scope not in {"project", "global"}:
+        print(f"invalid scope: {scope} (expected 'project' or 'global')", file=sys.stderr)
         return 2
     name = " ".join(name.split())
     description = " ".join(description.split())
@@ -1263,8 +1493,40 @@ def cmd_save(
             )
             return 2
 
-    mdir = expected_memory_dir(root)
+    norm_aliases = _normalize_aliases(aliases)
+    if absorbed_into is not None:
+        absorbed_into = os.path.normpath(absorbed_into.strip())
+        if not absorbed_into or absorbed_into == ".":
+            absorbed_into = None
+        elif not valid_memory_name(absorbed_into):
+            print(f"invalid absorbed_into hub filename: {absorbed_into}", file=sys.stderr)
+            return 2
+
+    # Security gate: reject credentials, hidden control/bidi chars, and spoofed framing tags.
+    sec_findings = security.validate_write_fields(
+        {
+            "file": file_name,
+            "name": name,
+            "description": description,
+            "title": title,
+            "source": source,
+            "aliases": ", ".join(norm_aliases) if norm_aliases else None,
+            "content": content,
+        }
+    )
+    if sec_findings:
+        summary = "; ".join(f"{f['field']}: {f['detail']}" for f in sec_findings[:5])
+        print(f"security gate rejected write: {summary}", file=sys.stderr)
+        return 2
+
+    mdir = resolve_store_dir(root, scope)
     mdir.mkdir(parents=True, exist_ok=True)
+    if absorbed_into is not None:
+        hub_path = resolve_inside(mdir, absorbed_into)
+        if hub_path is None or not hub_path.is_file():
+            print(f"absorbed_into hub does not exist in store: {absorbed_into}", file=sys.stderr)
+            return 2
+
     candidate = resolve_inside(mdir, file_name)
     if candidate is not None and candidate.is_file():
         try:
@@ -1305,6 +1567,13 @@ def cmd_save(
                 if catalog.is_file() and topic.samefile(catalog):
                     print("topic shares file identity with a memory catalog", file=sys.stderr)
                     return 2
+
+        # Hot/cold collision protection: reactivate cleanly if `<file>.off` exists.
+        cold_shadow = resolve_inside(mdir, file_name + ".off")
+        if create_only and (topic.is_file() or (cold_shadow is not None and cold_shadow.is_file())):
+            print(f"topic already exists (create_only): {file_name}", file=sys.stderr)
+            return 1
+        reactivated_cold = False
         existing = None
         if topic.is_file():
             try:
@@ -1312,9 +1581,26 @@ def cmd_save(
             except UnicodeDecodeError as exc:
                 print(f"cannot decode {topic} as UTF-8: {exc}", file=sys.stderr)
                 return 1
+        elif cold_shadow is not None and cold_shadow.is_file():
+            try:
+                existing = read_topic(cold_shadow)
+                reactivated_cold = True
+            except UnicodeDecodeError as exc:
+                print(f"cannot decode cold topic {cold_shadow} as UTF-8: {exc}", file=sys.stderr)
+                return 1
+
         try:
             merged = merge_topic(
-                existing, name, description, kind, modified, content, source
+                existing,
+                name,
+                description,
+                kind,
+                modified,
+                content,
+                source,
+                aliases=norm_aliases,
+                pinned=pinned,
+                absorbed_into=absorbed_into,
             )
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
@@ -1323,8 +1609,8 @@ def cmd_save(
             print("memory file with frontmatter exceeds the 40,000-byte limit", file=sys.stderr)
             return 2
         same = False
-        if existing is not None:
-            old_fields = frontmatter_fields(topic)
+        if existing is not None and not reactivated_cold:
+            old_meta = frontmatter_meta(topic)
             parts = split_frontmatter(existing)
             old_body = parts[1] if parts is not None else existing
             native_ok = False
@@ -1338,17 +1624,25 @@ def cmd_save(
                 )
             same = (
                 native_ok
-                and " ".join((old_fields.get("name") or "").split()) == name
-                and " ".join((old_fields.get("description") or "").split()) == description
-                and old_fields.get("type") == kind
-                and (source is None or old_fields.get("source") == source)
+                and " ".join((old_meta.get("name") or "").split()) == name
+                and " ".join((old_meta.get("description") or "").split()) == description
+                and old_meta.get("type") == kind
+                and (source is None or old_meta.get("source") == source)
+                and (norm_aliases is None or old_meta.get("aliases") == norm_aliases)
+                and (pinned is None or old_meta.get("pinned") is pinned)
+                and (absorbed_into is None or old_meta.get("absorbed_into") == absorbed_into)
                 and old_body.strip() == content.strip()
             )
         if not same:
             atomic_write(topic, merged)
+        if reactivated_cold and cold_shadow is not None and cold_shadow.is_file():
+            cold_shadow.unlink()
+            archive_text = _remove_cold_archive_line(archive_text, file_name + ".off")
+            if (mdir / "MEMORY-archive.md").is_file():
+                atomic_write(mdir / "MEMORY-archive.md", archive_text)
         try:
             updated, catalog = update_catalogs(
-                mdir, file_name, line, index_text, archive_text
+                mdir, file_name, line, index_text, archive_text, kind=kind
             )
         except Exception as exc:
             print(f"topic written but catalog update failed: {exc}", file=sys.stderr)
@@ -1360,9 +1654,22 @@ def cmd_save(
                 "file": str(topic),
                 "catalog": catalog,
                 "updated": updated,
+                "scope": scope,
             }
         )
     )
+    if scope == "global":
+        if index_over_budget(
+            mdir,
+            line_limit=GLOBAL_ENTRYPOINT_LINES,
+            target_units=GLOBAL_ENTRYPOINT_UNITS,
+        ):
+            print(
+                f"warning: global MEMORY.md exceeds {GLOBAL_ENTRYPOINT_LINES} lines / "
+                f"{GLOBAL_ENTRYPOINT_UNITS} UTF-16 units",
+                file=sys.stderr,
+            )
+        return 0
     if index_over_budget(mdir):
         if compact_index(root, True) != 0:
             print("save committed but the startup index is still over budget", file=sys.stderr)
@@ -1606,6 +1913,10 @@ def merge_topic(
     modified: str,
     content: str,
     source: str | None = None,
+    *,
+    aliases: list[str] | None = None,
+    pinned: bool | None = None,
+    absorbed_into: str | None = None,
 ) -> str:
     """Write a topic while preserving unknown frontmatter from an existing file."""
     quoted_name = json.dumps(name, ensure_ascii=False)
@@ -1662,6 +1973,15 @@ def merge_topic(
             data["description"] = normalized_description
             if source is not None:
                 data["source"] = source
+            if aliases is not None:
+                if aliases:
+                    data["aliases"] = aliases
+                else:
+                    data.pop("aliases", None)
+            if pinned is not None:
+                data["pinned"] = pinned
+            if absorbed_into is not None:
+                data["absorbed_into"] = absorbed_into
             metadata = data.get("metadata")
             if isinstance(metadata, dict):
                 metadata["type"] = kind
@@ -1679,6 +1999,15 @@ def merge_topic(
                 expected_unknown = copy.deepcopy(original_unknown)
                 if source is not None:
                     expected_unknown["source"] = source
+                if aliases is not None:
+                    if aliases:
+                        expected_unknown["aliases"] = aliases
+                    else:
+                        expected_unknown.pop("aliases", None)
+                if pinned is not None:
+                    expected_unknown["pinned"] = pinned
+                if absorbed_into is not None:
+                    expected_unknown["absorbed_into"] = absorbed_into
                 if unknown_mapping(reparsed) != expected_unknown:
                     raise RuntimeError(
                         "unknown frontmatter values would change type or value"
@@ -1774,6 +2103,16 @@ def merge_topic(
             )
         return "---\n" + front_out + "\n---\n\n" + content.strip() + "\n"
 
+    extra_lines = ""
+    if source is not None:
+        extra_lines += f"source: {quoted_source}\n"
+    if aliases:
+        aliases_yaml = json.dumps(aliases, ensure_ascii=False)
+        extra_lines += f"aliases: {aliases_yaml}\n"
+    if pinned is not None:
+        extra_lines += f"pinned: {'true' if pinned else 'false'}\n"
+    if absorbed_into is not None:
+        extra_lines += f"absorbed_into: {json.dumps(absorbed_into, ensure_ascii=False)}\n"
     return (
         "---\n"
         f"name: {quoted_name}\n"
@@ -1781,26 +2120,42 @@ def merge_topic(
         "metadata:\n"
         f"  type: {kind}\n"
         f"  modified: {modified}\n"
-        + (f"source: {quoted_source}\n" if source is not None else "")
-        + "---\n\n"
+        f"{extra_lines}"
+        "---\n\n"
         f"{content.strip()}\n"
     )
 
 
-def ensure_project_section(text: str) -> str:
+def ensure_section(text: str, heading: str) -> str:
     if not text.strip():
-        return "# Memory\n\n## Project\n"
-    if any(line.strip() == "## Project" for line in text.splitlines()):
+        return f"# Memory\n\n{heading}\n"
+    lines = text.splitlines()
+    if any(line.strip() == heading for line in lines):
         return text
-    return text.rstrip() + "\n\n## Project\n"
+    if heading in CANONICAL_SECTION_ORDER:
+        target_rank = CANONICAL_SECTION_ORDER.index(heading)
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped in CANONICAL_SECTION_ORDER and CANONICAL_SECTION_ORDER.index(stripped) > target_rank:
+                insert_at = idx
+                while insert_at > 0 and not lines[insert_at - 1].strip():
+                    insert_at -= 1
+                block = ["", heading, ""] if insert_at > 0 else [heading, ""]
+                lines[insert_at:insert_at] = block
+                return "\n".join(lines).rstrip() + "\n"
+    return text.rstrip() + f"\n\n{heading}\n"
 
 
-def append_to_project_section(text: str, line: str) -> str:
-    text = ensure_project_section(text)
+def ensure_project_section(text: str) -> str:
+    return ensure_section(text, "## Project")
+
+
+def append_to_section(text: str, heading: str, line: str) -> str:
+    text = ensure_section(text, heading)
     lines = text.splitlines()
     try:
         start = next(
-            index for index, value in enumerate(lines) if value.strip() == "## Project"
+            index for index, value in enumerate(lines) if value.strip() == heading
         )
     except StopIteration:
         return append_pointer_line(text, line)
@@ -1816,14 +2171,20 @@ def append_to_project_section(text: str, line: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def append_to_project_section(text: str, line: str) -> str:
+    return append_to_section(text, "## Project", line)
+
+
 def update_catalogs(
     mdir: Path,
     target: str,
     new_line: str,
     index_text: str | None = None,
     archive_text: str | None = None,
+    *,
+    kind: str | None = None,
 ) -> tuple[bool, str]:
-    """Update a pointer in MEMORY.md or MEMORY-archive.md; append if absent."""
+    """Update a pointer in MEMORY.md or MEMORY-archive.md; append under matching section if absent."""
     index_file = mdir / "MEMORY.md"
     archive_file = mdir / "MEMORY-archive.md"
     if index_text is None or archive_text is None:
@@ -1838,18 +2199,24 @@ def update_catalogs(
         atomic_write(archive_file, updated)
         return True, "archive"
 
-    atomic_write(index_file, append_to_project_section(index_text, new_line))
+    heading = SECTION_BY_KIND.get((kind or "").lower(), "## Project")
+    atomic_write(index_file, append_to_section(index_text, heading, new_line))
     return False, "index"
 
 
-def index_over_budget(mdir: Path) -> bool:
+def index_over_budget(
+    mdir: Path,
+    *,
+    line_limit: int = ENTRYPOINT_LINES,
+    target_units: int = COMPACT_TARGET_UNITS,
+) -> bool:
     index_file = mdir / "MEMORY.md"
     if not index_file.is_file():
         return False
     text = index_file.read_text(encoding="utf-8", errors="replace")
     return (
-        len(text.splitlines()) > ENTRYPOINT_LINES
-        or utf16_units(text) > COMPACT_TARGET_UNITS
+        len(text.splitlines()) > line_limit
+        or utf16_units(text) > target_units
     )
 
 
@@ -1896,6 +2263,13 @@ def cmd_index_add(
         description = " ".join(
             (description or fields.get("description") or title).split()
         )
+        sec_findings = security.validate_write_fields(
+            {"title": title, "description": description, "file": file_name}
+        )
+        if sec_findings:
+            summary = "; ".join(f"{f['field']}: {f['detail']}" for f in sec_findings[:5])
+            print(f"security gate rejected index-add: {summary}", file=sys.stderr)
+            return 2
         hook = description[:MAX_HOOK_CHARS]
         line = f"- [{title}]({file_name}) — {hook}"
         if (
@@ -1907,7 +2281,7 @@ def cmd_index_add(
             return 2
         try:
             updated, catalog = update_catalogs(
-                mdir, file_name, line, index_text, archive_text
+                mdir, file_name, line, index_text, archive_text, kind=fields.get("type")
             )
         except Exception as exc:
             print(f"catalog update failed: {exc}", file=sys.stderr)
@@ -1940,6 +2314,7 @@ def render_pointer_relative(pointer: dict, hook_chars: int) -> str:
 def compact_index(
     root: Path, write: bool, target_units: int = COMPACT_TARGET_UNITS
 ) -> int:
+    """Compact MEMORY.md across ALL sections using is_pinned() and absorbed_into."""
     mdir = expected_memory_dir(root)
     index_file = mdir / "MEMORY.md"
     archive_file = mdir / "MEMORY-archive.md"
@@ -1952,33 +2327,41 @@ def compact_index(
         original_text = text
 
         sections = parse_sections(text)
-        pre_lines: list[str] = []
-        project: list[dict] = []
-        project_notes: list[str] = []
-        for section in sections:
-            if section["title"] == "## Project":
-                for line in section["lines"]:
-                    pointer = parse_pointer(line)
-                    if pointer is None:
-                        if line.strip():
-                            project_notes.append(line.rstrip())
-                        continue
-                    if store_relative(mdir, pointer["target"]) == "MEMORY-archive.md":
-                        continue
-                    pointer["kind"] = topic_type(mdir, pointer["target"])
-                    project.append(pointer)
-            else:
-                if section["title"]:
-                    pre_lines.append(section["title"])
-                for line in section["lines"]:
-                    pointer = parse_pointer(line)
-                    if pointer is not None:
-                        pre_lines.append(render_pointer_relative(pointer, MAX_HOOK_CHARS))
-                    elif line.strip():
-                        pre_lines.append(line.rstrip())
+        # Collect structured items per section; archive pointer is re-emitted at the end.
+        structured_sections: list[dict[str, Any]] = []
+        all_pointers: list[dict[str, Any]] = []
+        absorbed_items: list[dict[str, Any]] = []
+        unpinned_candidates: list[dict[str, Any]] = []
+        pinned_items: list[dict[str, Any]] = []
 
-        essential = [p for p in project if p.get("kind") in {"user", "feedback"}]
-        candidates = [p for p in project if p.get("kind") not in {"user", "feedback"}]
+        for sec_idx, section in enumerate(sections):
+            sec_title = section["title"]
+            sec_items: list[tuple[str, Any]] = []
+            for line in section["lines"]:
+                pointer = parse_pointer(line)
+                if pointer is None:
+                    if line.strip():
+                        sec_items.append(("raw", line.rstrip()))
+                    continue
+                if store_relative(mdir, pointer["target"]) == "MEMORY-archive.md":
+                    continue
+                path = resolve_inside(mdir, pointer["target"])
+                meta = frontmatter_meta(path) if path and path.is_file() else {}
+                pointer["kind"] = (meta.get("type") or "").lower() or None
+                pointer["pinned"] = is_pinned(mdir, pointer["target"])
+                pointer["absorbed"] = has_valid_hub(mdir, meta)
+                pointer["_sec"] = sec_idx
+                pointer["_ord"] = len(all_pointers)
+                all_pointers.append(pointer)
+                sec_items.append(("pointer", pointer))
+                if pointer["pinned"]:
+                    pinned_items.append(pointer)
+                elif pointer["absorbed"]:
+                    absorbed_items.append(pointer)
+                else:
+                    unpinned_candidates.append(pointer)
+            structured_sections.append({"title": sec_title, "items": sec_items})
+
         archive_count = 0
         try:
             archive_source = read_catalog(mdir, "MEMORY-archive.md")
@@ -1990,71 +2373,116 @@ def compact_index(
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             print(f"cannot read {archive_file}: {exc}", file=sys.stderr)
             return 1
-        order = {id(item): index for index, item in enumerate(candidates)}
-        def mtime(item: dict) -> float:
+
+        def mtime(item: dict[str, Any]) -> float:
             path = resolve_inside(mdir, item["target"])
             try:
                 return path.stat().st_mtime if path and path.is_file() else 0.0
             except OSError:
                 return 0.0
-        candidates.sort(key=lambda item: (mtime(item), -order[id(item)]), reverse=True)
 
-        notes = list(project_notes)
-        base_lines = pre_lines + [""] + ["## Project"] + notes
-        base_text = "\n".join(base_lines) + "\n"
+        unpinned_candidates.sort(key=lambda item: (mtime(item), -item["_ord"]), reverse=True)
+
+        def compose(hook_chars: int, kept_ids: set[int]) -> str:
+            omitted_count = len(all_pointers) - len(kept_ids)
+            total_archived = archive_count + omitted_count
+            out_lines: list[str] = []
+            for sec in structured_sections:
+                sec_lines: list[str] = []
+                for kind_tag, val in sec["items"]:
+                    if kind_tag == "raw":
+                        sec_lines.append(val)
+                    elif val["_ord"] in kept_ids:
+                        h_limit = MAX_HOOK_CHARS if val["pinned"] else hook_chars
+                        sec_lines.append(render_pointer_relative(val, h_limit))
+                if sec["title"]:
+                    if sec_lines or sec["title"] == "## Project":
+                        if out_lines and out_lines[-1] != "":
+                            out_lines.append("")
+                        out_lines.append(sec["title"])
+                        out_lines.extend(sec_lines)
+                else:
+                    out_lines.extend(sec_lines)
+            if total_archived > 0:
+                if not any(line.strip() == "## Project" for line in out_lines):
+                    if out_lines and out_lines[-1] != "":
+                        out_lines.append("")
+                    out_lines.append("## Project")
+                out_lines.append(
+                    f"- [Older project memories](MEMORY-archive.md) — "
+                    f"{total_archived} entries moved out of the startup index"
+                )
+            return "\n".join(out_lines).rstrip() + "\n"
+
+        pinned_ids = {item["_ord"] for item in pinned_items}
+        base_text = compose(COMPACT_HOOK_CHARS, pinned_ids)
         if (
             len(base_text.splitlines()) > ENTRYPOINT_LINES
             or utf16_units(base_text) > target_units
         ):
-            print(
-                "cannot compact: pre-Project content and free-text Project notes "
-                "alone exceed the startup budget; move the notes into a topic file",
-                file=sys.stderr,
-            )
-            return 1
-
-        def compose(hook_chars: int, kept: list[dict]) -> str:
-            omitted = len(project) - len(kept)
-            total_archived = archive_count + omitted
-            lines = list(base_lines)
-            lines.extend(render_pointer_relative(item, hook_chars) for item in kept)
-            if total_archived > 0:
-                lines.append(
-                    f"- [Older project memories](MEMORY-archive.md) — "
-                    f"{total_archived} entries moved out of the startup index"
+            # Try shortening pinned hooks as a last resort before failing.
+            fits_pinned = False
+            for ph in (90, 70, 55, 40, 25):
+                # Temporarily test tighter hooks for pinned too by computing inline
+                test_lines = []
+                for sec in structured_sections:
+                    sl = []
+                    for kt, val in sec["items"]:
+                        if kt == "raw":
+                            sl.append(val)
+                        elif val["_ord"] in pinned_ids:
+                            sl.append(render_pointer_relative(val, ph))
+                    if sec["title"]:
+                        if sl or sec["title"] == "## Project":
+                            if test_lines and test_lines[-1] != "":
+                                test_lines.append("")
+                            test_lines.append(sec["title"])
+                            test_lines.extend(sl)
+                    else:
+                        test_lines.extend(sl)
+                test_text = "\n".join(test_lines).rstrip() + "\n"
+                if len(test_text.splitlines()) <= ENTRYPOINT_LINES and utf16_units(test_text) <= target_units:
+                    fits_pinned = True
+                    break
+            if not fits_pinned:
+                print(
+                    "cannot compact: pinned entries and free-text notes alone exceed the startup budget; "
+                    "mark domain-specific notes `pinned: false` or `absorbed_into: <hub>.md`",
+                    file=sys.stderr,
                 )
-            return "\n".join(lines) + "\n"
+                return 1
 
         chosen = None
         for hook_chars in (COMPACT_HOOK_CHARS, 70, 55, 40, 30, 20):
-            kept = list(essential)
-            for candidate in candidates:
-                trial = kept + [candidate]
-                candidate_text = compose(hook_chars, trial)
+            kept_ids = set(pinned_ids)
+            for candidate in unpinned_candidates:
+                trial_ids = kept_ids | {candidate["_ord"]}
+                candidate_text = compose(hook_chars, trial_ids)
                 if (
                     len(candidate_text.splitlines()) <= ENTRYPOINT_LINES
                     and utf16_units(candidate_text) <= target_units
                 ):
-                    kept = trial
+                    kept_ids = trial_ids
                 else:
                     break
-            candidate_text = compose(hook_chars, kept)
+            candidate_text = compose(hook_chars, kept_ids)
             if (
                 len(candidate_text.splitlines()) <= ENTRYPOINT_LINES
                 and utf16_units(candidate_text) <= target_units
             ):
-                chosen = (hook_chars, kept, candidate_text)
+                chosen = (hook_chars, kept_ids, candidate_text)
                 break
 
         if chosen is None:
-            print("cannot compact: no project-entry subset fits the startup budget", file=sys.stderr)
+            print("cannot compact: no entry subset fits the startup budget", file=sys.stderr)
             return 1
 
-        hook_chars, kept, new_text = chosen
-        omitted_items = [item for item in project if not any(item is kept_item for kept_item in kept)]
+        hook_chars, kept_ids, new_text = chosen
+        omitted_items = [item for item in all_pointers if item["_ord"] not in kept_ids]
         print(
-            f"compact: keep {len(kept)} project entries + {len(pre_lines)} pre-Project lines, "
-            f"move {len(omitted_items)} to MEMORY-archive.md, hook_chars={hook_chars}, "
+            f"compact: keep {len(kept_ids)} entries ({len(pinned_ids)} pinned), "
+            f"move {len(omitted_items)} to MEMORY-archive.md "
+            f"({len(absorbed_items)} absorbed), hook_chars={hook_chars}, "
             f"index={len(new_text.splitlines())} lines / {utf16_units(new_text)} units "
             f"(target {target_units})"
         )
@@ -2188,7 +2616,7 @@ def cold_store(root: Path, write: bool) -> int:
             path = resolve_inside(mdir, target)
             if path is None or not path.is_file():
                 continue
-            if topic_type(mdir, target) not in {"project", "reference"}:
+            if not is_cold_eligible(mdir, target):
                 continue
             try:
                 mtime = path.stat().st_mtime
@@ -2288,20 +2716,33 @@ def cold_store(root: Path, write: bool) -> int:
         return 0
 
 
-def dream_report(root: Path, days: int, limit: int) -> int:
-    """Read-only offline review: print stale candidates, broken refs, provenance.
+REMOVAL_HINT_RE = re.compile(
+    r"(?i)\b(removed|deleted|deprecated|retired|replaced|dropped|migrated away)\b|"
+    r"已删除|已移除|删除了|下线|弃用|移除"
+)
+PATH_LOCATOR_RE = re.compile(r"(?:::.*|:[A-Za-z0-9_./-]+|#L\d+(?:-L?\d+)?)$")
+BODY_UPDATE_HEADING_RE = re.compile(r"^##\s+.*\b(20\d{2}-\d{2}-\d{2})\b.*update", re.I | re.M)
 
-    It never edits memory. A candidate is not a verdict; the owner decides.
-    """
+
+def _strip_path_locator(ref: str) -> str:
+    return PATH_LOCATOR_RE.sub("", ref).rstrip("/")
+
+
+def analyze_store_static(
+    root: Path,
+    *,
+    days: int = 90,
+    include_cold: bool = False,
+) -> dict[str, Any]:
+    """Structured read-only static diagnostics across memory topics and catalogs."""
     mdir = expected_memory_dir(root)
     data, text, error = read_index(root)
     if error:
-        print(error, file=sys.stderr)
-        return 1
+        return {"ok": False, "error": error, "project": str(root), "store": str(mdir)}
     health = compute_health(root, mdir, data or b"", text or "")
 
-    def topic_date(path: Path, fields: dict[str, str]) -> datetime.date:
-        raw = fields.get("modified", "")
+    def topic_date(path: Path, meta: dict[str, Any]) -> datetime.date:
+        raw = str(meta.get("modified") or "")
         match = re.match(r"(\d{4}-\d{2}-\d{2})", raw)
         if match:
             try:
@@ -2327,12 +2768,17 @@ def dream_report(root: Path, days: int, limit: int) -> int:
         "docs/",
         "tests/",
         "labs/",
+        "analysis/",
         ".claude/",
     )
 
-    topics: list[tuple[Path, str, dict[str, str], str, datetime.date]] = []
+    globs = ["*.md", "*.md.off"] if include_cold else ["*.md"]
+    topics: list[tuple[Path, str, dict[str, Any], str, str, datetime.date]] = []
     if mdir.is_dir():
-        for path in sorted(mdir.rglob("*.md")):
+        paths: list[Path] = []
+        for pat in globs:
+            paths.extend(mdir.rglob(pat))
+        for path in sorted(set(paths)):
             if path.name in {"MEMORY.md", "MEMORY-archive.md"}:
                 continue
             if path.is_symlink() or not path.is_file():
@@ -2343,66 +2789,167 @@ def dream_report(root: Path, days: int, limit: int) -> int:
                 continue
             parts = split_frontmatter(full)
             body = parts[1] if parts is not None else full
-            fields = frontmatter_fields(path)
+            meta = frontmatter_meta(path)
             try:
                 relative = os.path.normpath(str(path.relative_to(mdir)))
             except ValueError:
                 continue
-            topics.append((path, relative, fields, body, topic_date(path, fields)))
+            topics.append((path, relative, meta, full, body, topic_date(path, meta)))
 
-    stale: list[tuple[datetime.date, str, str]] = []
-    broken: list[tuple[str, str]] = []
+    stale: list[dict[str, str]] = []
+    broken: list[dict[str, str]] = []
+    historical_removal_refs: list[dict[str, str]] = []
     missing_source: list[str] = []
-    for path, relative, fields, body, date in topics:
+    summary_drift: list[dict[str, str]] = []
+    prefix_counter: Counter[str] = Counter()
+
+    for path, relative, meta, full, body, date in topics:
+        stem = Path(relative[:-4] if relative.endswith(".off") else relative).stem
+        tokens = re.split(r"[-_]", stem)
+        if len(tokens) >= 2:
+            domain = tokens[1] if tokens[0] in {"project", "feedback", "user", "reference"} else tokens[0]
+            if len(domain) >= 3:
+                prefix_counter[domain.lower()] += 1
+
         if date < cutoff:
             match = stale_terms.search(body)
             if match:
-                stale.append((date, relative, match.group(0)))
-        for ref in re.findall(r"`([^`\n]{3,200})`", body):
-            ref = ref.strip().rstrip(".,;:)")
+                stale.append({"file": relative, "modified": date.isoformat(), "term": match.group(0)})
+
+        is_removal_note = bool(
+            REMOVAL_HINT_RE.search(relative)
+            or REMOVAL_HINT_RE.search(str(meta.get("name") or ""))
+            or REMOVAL_HINT_RE.search(str(meta.get("description") or ""))
+        )
+        for raw_ref in re.findall(r"`([^`\n]{3,200})`", body):
+            ref = raw_ref.strip().rstrip(".,;:)")
             if not ref.startswith(ref_prefixes) or "://" in ref:
                 continue
             if any(char in ref for char in "*<>$ "):
                 continue
-            if not (root / ref).exists():
-                broken.append((relative, ref))
-        if fields.get("type") in {"feedback", "user"}:
-            try:
-                full = read_topic(path)
-            except (OSError, UnicodeDecodeError):
-                full = body
-            if not (
-                fields.get("source")
-                or re.search(r"^originSessionId:\s*\S+", full, re.M)
+            base_ref = _strip_path_locator(ref)
+            if not base_ref or (root / base_ref).exists():
+                continue
+            entry = {"file": relative, "ref": ref, "base_path": base_ref}
+            if is_removal_note:
+                historical_removal_refs.append(entry)
+            else:
+                broken.append(entry)
+
+        if (meta.get("type") or "").lower() in {"feedback", "user"}:
+            has_provenance = bool(
+                meta.get("source")
+                or meta.get("originSessionId")
+                or re.search(r"^\s*originSessionId:\s*\S+", full, re.M)
                 or re.search(r"https?://", full)
-            ):
+            )
+            if not has_provenance:
                 missing_source.append(relative)
 
-    stale.sort()
-    broken = sorted(set(broken))
+        # Detect notes whose body has dated "## YYYY-MM-DD update" later than description date.
+        desc = str(meta.get("description") or "")
+        desc_dates = re.findall(r"\b(20\d{2}-\d{2}-\d{2})\b", desc)
+        body_updates = BODY_UPDATE_HEADING_RE.findall(body)
+        if desc_dates and body_updates and max(body_updates) > max(desc_dates):
+            summary_drift.append(
+                {
+                    "file": relative,
+                    "description_date": max(desc_dates),
+                    "latest_body_update": max(body_updates),
+                }
+            )
+
+    stale.sort(key=lambda x: (x["modified"], x["file"]))
+    broken = list({(x["file"], x["ref"]): x for x in broken}.values())
+    broken.sort(key=lambda x: (x["file"], x["ref"]))
+    historical_removal_refs = list({(x["file"], x["ref"]): x for x in historical_removal_refs}.values())
+    historical_removal_refs.sort(key=lambda x: (x["file"], x["ref"]))
     missing_source.sort()
+    summary_drift.sort(key=lambda x: x["file"])
+    domain_clusters = [
+        {"domain": dom, "count": cnt}
+        for dom, cnt in prefix_counter.most_common(12)
+        if cnt >= 4
+    ]
+
+    return {
+        "ok": True,
+        "project": str(root),
+        "store": str(mdir),
+        "checked_at": health.get("checked_at", ""),
+        "health_ok": bool(health.get("ok")),
+        "warnings": health.get("warnings", []),
+        "index": health.get("index", {}),
+        "files": health.get("files", {}),
+        "security": health.get("security", []),
+        "stale": stale,
+        "broken_refs": broken,
+        "historical_removal_refs": historical_removal_refs,
+        "missing_source": missing_source,
+        "summary_drift": summary_drift,
+        "domain_clusters": domain_clusters,
+        "include_cold": include_cold,
+        "days": days,
+    }
+
+
+def dream_report(
+    root: Path,
+    days: int,
+    limit: int,
+    *,
+    include_cold: bool = False,
+    as_json: bool = False,
+) -> int:
+    """Read-only offline review: print stale candidates, broken refs, provenance, startup bloat."""
+    report = analyze_store_static(root, days=days, include_cold=include_cold)
+    if not report.get("ok"):
+        print(report.get("error") or "dream report failed", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    idx = report.get("index", {})
+    files = report.get("files", {})
+    stale = report["stale"]
+    broken = report["broken_refs"]
+    removed_refs = report["historical_removal_refs"]
+    missing_source = report["missing_source"]
+    summary_drift = report["summary_drift"]
+    clusters = report["domain_clusters"]
 
     print("# Memory dream")
-    print(f"\nProject: {root}")
-    print(f"Store: {mdir}")
-    print(f"Checked: {health.get('checked_at', '')}")
-    print(f"Health: {'ok' if health.get('ok') else 'issues'}")
-    for warning in health.get("warnings", []):
+    print(f"\nProject: {report['project']}")
+    print(f"Store: {report['store']}")
+    print(f"Checked: {report['checked_at']}")
+    print(f"Health: {'ok' if report['health_ok'] else 'issues'}")
+    print(
+        f"Index: {idx.get('lines', 0)} lines / {idx.get('utf16_units', 0)} UTF-16 units / "
+        f"{idx.get('bytes', 0)} UTF-8 bytes "
+        f"(pinned: {idx.get('pinned_entries', 0)} entries, {idx.get('pinned_units', 0)} units)"
+    )
+    for warning in report.get("warnings", []):
         print(f"- {warning}")
 
     print(f"\n## Date-sensitive candidates older than {days} days ({len(stale)})")
     print("Age plus wording is a prompt for review, not proof that the rule is wrong.")
-    for date, relative, term in stale[:limit]:
-        print(f"- [ ] {relative} — modified {date.isoformat()}, term `{term}`")
+    for item in stale[:limit]:
+        print(f"- [ ] {item['file']} — modified {item['modified']}, term `{item['term']}`")
     if len(stale) > limit:
         print(f"- ... and {len(stale) - limit} more")
 
     print(f"\n## Unresolved local references ({len(broken)})")
-    print("Checked under the project root only; a path may be relative to another checkout.")
-    for relative, ref in broken[:limit]:
-        print(f"- [ ] {relative} — `{ref}`")
+    print("Checked under the project root only (locators stripped); historical removal notes listed separately.")
+    for item in broken[:limit]:
+        print(f"- [ ] {item['file']} — `{item['ref']}`")
     if len(broken) > limit:
         print(f"- ... and {len(broken) - limit} more")
+
+    if removed_refs:
+        print(f"\n## Historical removal references ({len(removed_refs)})")
+        for item in removed_refs[:limit]:
+            print(f"- [i] {item['file']} — `{item['ref']}` (removal documented)")
 
     print(f"\n## Feedback/user notes without provenance ({len(missing_source)})")
     for relative in missing_source[:limit]:
@@ -2410,12 +2957,31 @@ def dream_report(root: Path, days: int, limit: int) -> int:
     if len(missing_source) > limit:
         print(f"- ... and {len(missing_source) - limit} more")
 
-    cold_count = health.get("files", {}).get("cold", 0)
-    cold_unlisted = health.get("files", {}).get("cold_unlisted", [])
-    print(f"\n## Cold storage ({cold_count} files, {len(cold_unlisted)} unlisted)")
+    if summary_drift:
+        print(f"\n## Summary vs body update drift ({len(summary_drift)})")
+        for item in summary_drift[:limit]:
+            print(
+                f"- [ ] {item['file']} — description dated {item['description_date']}, "
+                f"body updated {item['latest_body_update']}"
+            )
+
+    if clusters:
+        print(f"\n## Large topic clusters (>=4 files)")
+        for item in clusters[:limit]:
+            print(f"- {item['domain']}: {item['count']} topics (candidate for domain hub)")
+
+    cold_count = files.get("cold", 0)
+    cold_unlisted = files.get("cold_unlisted", [])
+    cold_collisions = files.get("cold_collisions", [])
+    print(
+        f"\n## Cold storage ({cold_count} files, {len(cold_unlisted)} unlisted, "
+        f"{len(cold_collisions)} hot/cold collisions)"
+    )
     print("Cold bodies are searchable by `agent-memory search`; the plugin does not scan them.")
     for relative in cold_unlisted[:limit]:
         print(f"- [ ] {relative} missing from MEMORY-archive.md")
+    for relative in cold_collisions[:limit]:
+        print(f"- [ ] {relative} exists in both hot .md and cold .md.off")
 
     print("\nDream is read-only; resolve contradictions and expiry against live sources.")
     return 0

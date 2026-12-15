@@ -1,0 +1,23 @@
+{
+  "llm": {
+    "allow_cloud": false,
+    "search": {
+      "provider": "openai_compat",
+      "base_url": "http://localhost:11434/v1",
+      "model": "qwen2.5:7b",
+      "timeout_s": 5
+    },
+    "extract": {
+      "provider": "openai_compat",
+      "base_url": "http://localhost:11434/v1",
+      "model": "qwen2.5:14b",
+      "timeout_s": 90
+    },
+    "dream": {
+      "provider": "openai_compat",
+      "base_url": "http://localhost:11434/v1",
+      "model": "qwen2.5:32b",
+      "timeout_s": 150
+    }
+  }
+}

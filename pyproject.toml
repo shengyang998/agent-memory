@@ -1,6 +1,6 @@
 [project]
 name = "agent-memory"
-version = "0.1.0"
+version = "0.2.0"
 description = "Share one canonical project memory store across Claude Code, Codex, OpenCode, omp, Kiro CLI, and Antigravity (agy)"
 readme = "README.md"
 license = { text = "MIT" }
