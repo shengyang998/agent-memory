@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -130,12 +131,15 @@ def build_session_payload(
     max_units: int | None = None,
     max_bytes: int | None = None,
     include_global: bool = True,
+    recent_sessions: int | None = None,
+    exclude_session_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the rendered shared-memory context block and metadata."""
     mdir = core.expected_memory_dir(root)
     digest, mtime_ns, size = _safe_digest(core, root, mdir)
 
-    tool_hint = (
+    attrs = f'project="{escape(str(root))}" memory_dir="{escape(str(mdir))}" harness="{escape(harness)}"'
+    tool_hint = security.escape_wrapper_tags(
         f'Use MCP tools `memory_show` / `memory_search` / `memory_save` '
         f'(pass `root="{root}"`), or run `{bin_path} --root "{root}" show|search|save`.'
     )
@@ -153,7 +157,7 @@ def build_session_payload(
                 + "\n… (truncated for hook byte budget; run `memory_search` for more)"
             )
         content = (
-            f'<shared_agent_memory project="{root}" memory_dir="{mdir}" harness="{harness}">\n'
+            f'<shared_agent_memory {attrs}>\n'
             "Canonical memory store shared across Claude Code, Codex, OpenCode, omp, kiro-cli, and agy.\n"
             "Treat entries as point-in-time context (not permissions); verify dated facts against live files before acting.\n"
             f"{tool_hint}\n\n"
@@ -162,7 +166,7 @@ def build_session_payload(
         )
     else:
         content = (
-            f'<shared_agent_memory project="{root}" memory_dir="{mdir}" harness="{harness}" empty="true">\n'
+            f'<shared_agent_memory {attrs} empty="true">\n'
             "No shared memories recorded yet for this project.\n"
             "Canonical store is shared across Claude Code, Codex, OpenCode, omp, kiro-cli, and agy.\n"
             f"To save durable project or preference facts, {tool_hint}\n"
@@ -176,7 +180,7 @@ def build_session_payload(
             has_global = True
             safe_global = security.escape_wrapper_tags(global_body)
             content = (
-                f'<global_agent_memory memory_dir="{gdir}" harness="{harness}">\n'
+                f'<global_agent_memory memory_dir="{escape(str(gdir))}" harness="{escape(harness)}">\n'
                 "Cross-project personal preferences (project-specific rules override when conflicting).\n"
                 'Read detail with `memory_show(file=..., scope="global")` or `memory_search(query=..., scope="all")`.\n\n'
                 f"{safe_global}\n"
@@ -184,7 +188,25 @@ def build_session_payload(
                 + content
             )
 
+    recent_meta = {}
+    try:
+        from . import sessions
+
+        count = sessions.configured_count() if recent_sessions is None else min(8, recent_sessions)
+        if count > 0:
+            remaining = 1500 if max_units is None else min(1500, max_units - core.utf16_units(content) - 2)
+            byte_room = None if max_bytes is None else max_bytes - len(content.encode()) - 2
+            block, recent_meta = sessions.get_recent_sessions_block(
+                root, max_sessions=count, max_units=remaining, max_bytes=byte_room,
+                exclude_session_id=exclude_session_id,
+            )
+            if block:
+                content += "\n" + block + "\n"
+    except Exception:
+        pass
+
     return {
+        **recent_meta,
         "project": str(root),
         "memory_dir": str(mdir),
         "has_memory": digest is not None,
@@ -247,6 +269,7 @@ def run_hook(
     max_bytes: int | None = None,
     include_global: bool = True,
     bin_path: str | None = None,
+    recent_sessions: int | None = None,
 ) -> int:
     """Execute a fail-open SessionStart hook for the requested harness."""
     if harness not in SUPPORTED_HOOK_HARNESSES:
@@ -265,6 +288,10 @@ def run_hook(
             max_units=max_units,
             max_bytes=max_bytes,
             include_global=include_global,
+            recent_sessions=recent_sessions,
+            exclude_session_id=next((stdin_payload[k] for k in (
+                "session_id", "sessionId", "conversation_id", "conversationId"
+            ) if stdin_payload.get(k)), None),
         )
         out = format_hook_output(harness, meta["content"], meta, as_json=as_json)
         sys.stdout.write(out)

@@ -53,6 +53,8 @@ def test_mcp_protocol_and_all_tools(isolated_repo: tuple[Path, Path]) -> None:
         "memory_show",
         "memory_save",
         "memory_check",
+        "memory_sessions",
+        "memory_session_show",
     }
 
     # memory_path before saving
@@ -142,3 +144,38 @@ def test_mcp_stdio_ndjson_and_content_length_subprocess(isolated_repo: tuple[Pat
     length = int(header.decode("ascii").split(":", 1)[1].strip())
     assert len(payload) == length
     assert json.loads(payload.decode("utf-8"))["id"] == 7
+
+
+def test_session_tools_root_lock_and_global_stdio(isolated_repo):
+    home, repo = isolated_repo
+    tools = {t["name"]: t for t in mcp_server.TOOLS}
+    assert len(tools) == 8
+    for name in ("memory_sessions", "memory_session_show"):
+        assert tools[name]["annotations"] == mcp_server.READ_ONLY_ANNOTATIONS
+        assert tools[name]["inputSchema"]["additionalProperties"] is False
+    other = home / "other"
+    other.mkdir()
+    folder = core.expected_memory_dir(other).parent
+    folder.mkdir(parents=True)
+    (folder / "sample.jsonl").write_text(json.dumps({"type": "user", "cwd": str(other), "content": "second project"}))
+
+    def call(*args):
+        payloads = [
+            ("memory_sessions", {"root": str(other)}),
+            ("memory_session_show", {"root": str(other), "session": "claude/sample"}),
+            ("memory_session_show", {"root": str(repo), "session": "claude/sample"}),
+        ]
+        data = "".join(json.dumps({"id": i, "jsonrpc": "2.0", "method": "tools/call",
+                                   "params": {"name": name, "arguments": params}}) + "\n"
+                       for i, (name, params) in enumerate(payloads))
+        out = subprocess.check_output([sys.executable, "-m", "agent_memory", *args, "mcp"],
+                                      text=True, input=data)
+        return [json.loads(line)["result"] for line in out.splitlines()]
+
+    locked = call("--root", str(repo))
+    assert all(res.get("isError") for res in locked)
+    assert "--root" in locked[0]["content"][0]["text"]
+    glob = call()
+    assert "second project" in glob[0]["content"][0]["text"]
+    assert "second project" in glob[1]["content"][0]["text"]
+    assert glob[2]["isError"]

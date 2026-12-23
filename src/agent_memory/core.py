@@ -1392,7 +1392,14 @@ def cmd_sync(root: Path) -> int:
             f"invalid={len(links['invalid'])} | "
             f"unindexed={len(result['files']['unindexed'])}"
         )
-        return 0
+    try:
+        from . import sessions
+
+        if sessions.configured_count() > 0:
+            sessions.get_recent_sessions_block(root, ttl_s=-1, refresh_deadline_s=2.0)
+    except Exception:
+        pass
+    return 0
 
 
 def valid_memory_name(name: str) -> bool:

@@ -10,7 +10,7 @@ import signal
 import sys
 from pathlib import Path
 
-from . import __version__, core, dream_engine, extract, search as search_mod
+from . import __version__, core, dream_engine, extract, search as search_mod, sessions, transcripts
 from .harnesses import (
     HarnessEnv,
     format_status_table,
@@ -117,6 +117,22 @@ def build_parser() -> argparse.ArgumentParser:
     snap = sub.add_parser("snapshot", help="create an external backup snapshot outside the 200-file memory scan")
     snap.add_argument("--label", default="manual")
 
+    ls = sub.add_parser("sessions", help="list or search local project sessions")
+    ls.add_argument("--query")
+    ls.add_argument("--harness", nargs="+", action="extend", choices=transcripts.ALL_TRANSCRIPT_HARNESSES)
+    ls.add_argument("--role", choices=["user", "assistant", "all"], default="user")
+    ls.add_argument("--since-hours", type=float, default=168)
+    ls.add_argument("--limit", type=int, default=10)
+    ls.add_argument("--json", action="store_true", dest="as_json")
+
+    page = sub.add_parser("session-show", help="read a local project transcript")
+    page.add_argument("session")
+    page.add_argument("--roles", choices=["user", "assistant", "all"], default="all")
+    page.add_argument("--from-turn", type=int, default=0)
+    page.add_argument("--to-turn", type=int)
+    page.add_argument("--max-chars", type=int, default=12000)
+    page.add_argument("--json", action="store_true", dest="as_json")
+
     ext_p = sub.add_parser("extract", help="incrementally extract durable memories from recent cross-harness sessions")
     ext_p.add_argument("--harness", action="append", default=None)
     ext_p.add_argument("--since-hours", type=float, default=48.0)
@@ -169,6 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     hook_p.add_argument("--json", action="store_true", dest="as_json")
     hook_p.add_argument("--max-units", type=int, default=None)
     hook_p.add_argument("--max-bytes", type=int, default=None)
+    hook_p.add_argument("--recent-sessions", type=int)
     hook_p.add_argument("--no-global", action="store_true")
 
     sub.add_parser("mcp", help="run stdio JSON-RPC 2.0 MCP server")
@@ -194,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
             max_units=args.max_units,
             max_bytes=args.max_bytes,
             include_global=not args.no_global,
+            recent_sessions=args.recent_sessions,
             bin_path=str(bin_path),
         )
     if args.command == "mcp":
@@ -236,6 +254,40 @@ def main(argv: list[str] | None = None) -> int:
 
     root = core.project_root(args.root)
     core.guard_overrides(root)
+
+    if args.command in ("sessions", "session-show"):
+        try:
+            if args.command == "sessions":
+                result = sessions.list_or_search_sessions(
+                    root, query=args.query, harnesses=args.harness, role=args.role,
+                    since_hours=args.since_hours, limit=args.limit,
+                )
+            else:
+                result = sessions.show_session(
+                    root, args.session, roles=args.roles, from_turn=args.from_turn,
+                    to_turn=args.to_turn, max_chars=args.max_chars,
+                )
+        except ValueError as exc:
+            if args.as_json:
+                print(json.dumps({"error": str(exc)}))
+            else:
+                print(str(exc), file=sys.stderr)
+            return 1
+        if args.as_json:
+            print(json.dumps(result, ensure_ascii=False))
+        elif args.command == "session-show":
+            print(result["content"])
+        else:
+            for entry in result["results"]:
+                print(f'{entry["updated_at"]} {entry["session"]} ({entry["user_turns"]} user turns)')
+                print("  " + entry["first_user_prompt"])
+                if "last_user_prompt" in entry:
+                    print("  " + entry["last_user_prompt"])
+                for hit in entry.get("snippets", []):
+                    print(f'  [{hit["turn"]}:{hit["role"]}] {hit["text"]}')
+        if not args.as_json and result["partial"]:
+            print("Partial results (scan limit reached or files unavailable).", file=sys.stderr)
+        return 0
 
     if args.command == "path":
         return core.cmd_path(root, scope=args.scope)

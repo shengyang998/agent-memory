@@ -1,4 +1,7 @@
 {
+  "hook": {
+    "recent_sessions": 0
+  },
   "llm": {
     "allow_cloud": false,
     "search": {
@@ -17,7 +20,12 @@
       "provider": "openai_compat",
       "base_url": "http://localhost:11434/v1",
       "model": "qwen2.5:32b",
-      "timeout_s": 150
+      "timeout_s": 150,
+      "token_param": "max_completion_tokens",
+      "temperature": null,
+      "reasoning_effort": "low",
+      "retry_on_length": true,
+      "max_retry_tokens": 16384
     }
   }
 }

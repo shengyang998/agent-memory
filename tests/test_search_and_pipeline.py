@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from agent_memory import core, dream_engine, extract, llm, search, transcripts
+from agent_memory import core, dream_engine, extract, llm, search, security, transcripts
 
 
 class FakeLLMRunner(llm.LLMRunner):
@@ -165,13 +166,13 @@ def test_transcript_readers_cover_all_six_harnesses(isolated_env: tuple[Path, Pa
     cdir = home / ".claude" / "projects" / core.sanitize_path(str(root))
     cdir.mkdir(parents=True)
     (cdir / "sess-claude-1.jsonl").write_text(
-        json.dumps({"type": "user", "message": {"content": "Please remember rule X"}}) + "\n"
-        + json.dumps({"type": "assistant", "message": {"content": "Got it."}}) + "\n",
+        json.dumps({"cwd": str(root), "type": "user", "message": {"content": "Please remember rule X"}}) + "\n"
+        + json.dumps({"cwd": str(root), "type": "assistant", "message": {"content": "Got it."}}) + "\n",
         encoding="utf-8",
     )
 
     # 2. Codex
-    xdir = home / ".codex" / "sessions" / "2026" / "12" / "15"
+    xdir = home / ".codex" / "sessions" / date.today().strftime("%Y/%m/%d")
     xdir.mkdir(parents=True)
     (xdir / "rollout-1.jsonl").write_text(
         json.dumps({"type": "session_meta", "payload": {"session_id": "codex-1", "cwd": str(root)}}) + "\n"
@@ -251,8 +252,8 @@ def test_extract_low_risk_auto_apply_and_feedback_hold(
     cdir = home / ".claude" / "projects" / core.sanitize_path(str(root))
     cdir.mkdir(parents=True)
     (cdir / "sess-ext-1.jsonl").write_text(
-        json.dumps({"type": "user", "message": {"content": "We switched build tool to uv and always prefer concise tables in reports." * 3}}) + "\n"
-        + json.dumps({"type": "assistant", "message": {"content": "Understood, using uv and concise tables." * 3}}) + "\n",
+        json.dumps({"cwd": str(root), "type": "user", "message": {"content": "We switched build tool to uv and always prefer concise tables in reports. Run uv run pytest." * 3}}) + "\n"
+        + json.dumps({"cwd": str(root), "type": "assistant", "message": {"content": "Understood, using uv and concise tables." * 3}}) + "\n",
         encoding="utf-8",
     )
 
@@ -304,8 +305,8 @@ def test_extract_low_risk_auto_apply_and_feedback_hold(
     (cdir / "ses_dup.jsonl").write_text(
         "\n".join(
             [
-                json.dumps({"type": "user", "message": {"role": "user", "content": "Mentioning memory_save in text is not a tool call." * 3}}),
-                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": "Acknowledged, using uv." * 3}}),
+                json.dumps({"cwd": str(root), "type": "user", "message": {"role": "user", "content": "Mentioning memory_save in text is not a tool call." * 3}}),
+                json.dumps({"cwd": str(root), "type": "assistant", "message": {"role": "assistant", "content": "Acknowledged, using uv." * 3}}),
             ]
         )
         + "\n",
@@ -323,7 +324,7 @@ def test_extract_low_risk_auto_apply_and_feedback_hold(
                         "type": "project",
                         "content": "Overwritten content.",
                         "confidence": 0.95,
-                        "evidence_quote": "using uv",
+                        "evidence_quote": "Acknowledged, using uv",
                     }
                 ]
             }
@@ -367,7 +368,7 @@ def test_semantic_dream_apply_sha_conflict_and_rollback(
                     {
                         "action": "sync_description",
                         "file": "project_status.md",
-                        "description": "2026-06-01 upgraded to v2",
+                        "description": "Since 2026-01-01, 2026-06-01 upgraded to v2",
                         "rationale": "Body has newer 2026-06-01 update section.",
                     },
                     {
@@ -416,6 +417,7 @@ def test_semantic_dream_apply_sha_conflict_and_rollback(
         json.dumps(
             {
                 "proposal_id": "bad",
+                "project": str(root),
                 "file_hashes": {},
                 "actions": [
                     {"action": "add_aliases", "file": "MEMORY.md", "aliases": ["evil"], "risk": "low-risk", "approved": True},
@@ -514,3 +516,325 @@ def test_semantic_dream_apply_sha_conflict_and_rollback(
     rb_proj = dream_engine.rollback_snapshot(root, g_snap.name)
     assert rb_proj["ok"] is True
     assert "Newer global value" in (core.global_memory_dir() / "user_global_pref.md").read_text(encoding="utf-8")
+
+
+def test_asymmetric_excerpt_focus_and_limits():
+    turns = [transcripts.Turn(0, "user", "early correction")]
+    dump = "start\n" + chr(96) * 3 + "python\n" + "dump\n" * 100 + chr(96) * 3 + "\nverdict"
+    turns.extend(transcripts.Turn(i, "assistant", dump) for i in range(1, 80))
+    excerpt, included, meta = transcripts.format_turns_excerpt_with_meta(turns, max_chars=900)
+    assert "early correction" in excerpt and "[code block: 100 lines omitted]" in excerpt
+    assert included[0].index == 0 and included[-1].index == 79
+    assert meta["highest_contiguous_index"] == 0 and meta["omitted_assistant"] > 0
+    assert len(excerpt) <= 900
+    assert "[20:ASSISTANT]" in transcripts.format_turns_excerpt(turns, focus_turn=20, max_chars=300)
+    assert "ASSISTANT" not in transcripts.format_turns_excerpt(turns, user_only=True)
+    single = [transcripts.Turn(9, "user", "x" * 10000 + "tail")]
+    for n in (0, 1, 45, 100, 500, 1500):
+        text = transcripts.format_turns_excerpt(single, max_chars=n)
+        assert len(text) <= n
+        if n >= 100:
+            assert text.endswith("tail") and "truncated" in text
+
+
+def test_contiguous_extraction_and_grounding(isolated_env):
+    home, root = isolated_env
+    folder = core.expected_memory_dir(root).parent
+    folder.mkdir(parents=True)
+    rows = [{"type": "user", "content": "Keep   version 42 at /Users/alice/repo " + "x" * 1300},
+            {"type": "assistant", "content": "assistant alone says so"}]
+    rows.extend({"type": "user", "content": f"turn {n} " + "y" * 2000} for n in range(2, 35))
+    (folder / "many.jsonl").write_text("".join(json.dumps(dict(r, cwd=str(root))) + "\n" for r in rows))
+    base = {"file": "note.md", "name": "note", "description": "See /Users/<user>/repo",
+            "type": "project", "content": "Use /Users/<user>/repo with version 999 and --unknown",
+            "evidence_quote": "keep version 42 at /Users/<user>/repo"}
+    fake = FakeLLMRunner([{"candidates": [base, dict(base, evidence_quote="imagined"),
+                           dict(base, type="feedback", evidence_quote="assistant alone")]},
+                          {"candidates": [dict(base, description="[REDACTED_EMAIL]", evidence_quote="turn")]}])
+    first = extract.run_extract(root, runner=fake, auto_apply="low-risk")
+    assert first["queued"] == 1 and first["applied"] == 0
+    data = json.loads((Path(first["proposal_dir"]) / "proposal.json").read_text())
+    candidate, = data["queued_for_review"]
+    assert candidate["source"] == "session:claude/many#turn=0"
+    assert candidate["risk"] == "review"
+    assert set(candidate["ungrounded_literals"]) == {"999", "--unknown"}
+    assert str(home) in candidate["description"] and str(home) in candidate["content"]
+    next_turn = extract.load_extract_state(root)["sessions"]["claude:many"]["last_turn_index"]
+    assert 2 < next_turn < len(rows)
+    for i in range(next_turn):
+        assert f"[{i}:" in fake.calls[0][1]
+    second = extract.run_extract(root, runner=fake)
+    assert second["candidates_total"] == 0 and f"[{next_turn}:USER]" in fake.calls[1][1]
+
+
+def test_single_digit_literals_ignore_markdown_numbering():
+    assert security.missing_literals("Retry 3 times", "Retry 9 times") == ["3"]
+    assert security.missing_literals("1. item\n  2. other", "item\nother") == []
+    assert security.missing_literals("Retry 3 times", "3. Retry 9 times") == ["3"]
+
+
+def test_dream_live_patch_packet_lock_and_literal_gate(isolated_env):
+    _, root = isolated_env
+    body = "old phrase\nrepeat repeat\n" + "x" * 8000 + "\nKEEP TAIL"
+    assert core.cmd_save(root, "topic.md", "topic", "Limit 128", "project", "Topic", body) == 0
+    assert core.cmd_save(root, "external.md", "external", "Other", "project", "Other", "Elsewhere") == 0
+    update = {"action": "update_topic", "file": "topic.md"}
+    fake = FakeLLMRunner([{"actions": [
+        dict(update, rationale="From /Users/<user>/repo", edits=[{"find": "old phrase", "replace": "new phrase"},
+                            {"find": "new phrase", "replace": "final phrase"}]),
+        dict(update, edits=[{"find": "repeat", "replace": "bad"}]),
+        dict(update, edits=[{"find": "missing", "replace": "bad"}]),
+        dict(update, edits=[{"find": "old phrase", "replace": "[REDACTED_EMAIL]"}]),
+        dict(update, content="summary", content_truncated=False),
+        dict(update, file="external.md", content="other"),
+        {"action": "sync_description", "file": "topic.md", "description": "Limit"},
+    ]}])
+    result = dream_engine.run_semantic_dream(root, runner=fake, max_candidates=1)
+    evidence, = json.loads(fake.calls[0][1])["candidates"]
+    assert evidence["content_truncated"] and evidence["content_chars"] >= 8000
+    assert len(evidence["content_preview"]) == 6000 and "description:" not in evidence["content_preview"]
+    proposal = Path(result["proposal_path"])
+    data = json.loads(proposal.read_text())
+    assert {a["reason"] for a in data["skipped"]} == {
+        "patch_find_not_unique", "patch_find_missing", "content_truncated",
+        "outside_evidence_packet", "invalid_or_redacted_fields",
+    }
+    assert len(data["actions"]) == 2 and data["actions"][1]["risk"] == "review"
+    assert not dream_engine.apply_proposal(root, proposal, policy="low-risk")["applied"]
+    applied = dream_engine.apply_proposal(root, proposal, policy="all")
+    assert len(applied["applied"]) == 2
+    text = (core.expected_memory_dir(root) / "topic.md").read_text()
+    assert "final phrase" in text and "x" * 8000 + "\nKEEP TAIL" in text
+
+
+def test_excerpt_watermark_skips_ineligible_and_defers_partial_boundary():
+    T = transcripts.Turn
+    turns = [T(4, "user", "x" * 180), T(5, "tool", "hidden"), T(6, "assistant", "\u200b")]
+    _, selected, meta = transcripts.format_turns_excerpt_with_meta(turns, focus_turn=4)
+    assert [t.index for t in selected] == [4] and meta["highest_contiguous_index"] == 6
+    turns.extend([T(7, "user", "y" * 180), T(10, "user", "z" * 180)])
+    _, selected, meta = transcripts.format_turns_excerpt_with_meta(turns, focus_turn=4, max_chars=360)
+    assert [t.index for t in selected] == [4]
+    assert meta["highest_contiguous_index"] == 6 and meta["omitted_user"] == 2
+    _, selected, meta = transcripts.format_turns_excerpt_with_meta(turns, focus_turn=4, max_chars=165)
+    assert len(selected) == 1 and "truncated" in selected[0].text
+    assert meta["highest_contiguous_index"] == 6
+
+
+def test_extract_defers_clipped_final_turn(isolated_env):
+    _, root = isolated_env
+    folder = core.expected_memory_dir(root).parent
+    folder.mkdir(parents=True)
+    final = "a" * 500 + "keep this middle" + "b" * 500
+    prompts = ["x" * 1000] * 11 + [final]
+    (folder / "boundary.jsonl").write_text("".join(
+        json.dumps(dict(type="user", cwd=str(root), content=p)) + "\n" for p in prompts
+    ))
+    fake = FakeLLMRunner([{"candidates": []}] * 2)
+    assert extract.run_extract(root, runner=fake)["sessions_succeeded"] == 1
+    assert extract.load_extract_state(root)["sessions"]["claude:boundary"]["last_turn_index"] == 11
+    assert "[11:USER]" not in fake.calls[0][1]
+    assert extract.run_extract(root, runner=fake)["sessions_succeeded"] == 1
+    assert final in fake.calls[1][1]
+
+
+def test_excerpt_defers_earliest_clipped_turn_across_roles():
+    T = transcripts.Turn
+    turns = [T(0, "user", "x" * 150), T(1, "user", "y" * 2000), T(2, "assistant", "z" * 100)]
+    _, _, meta = transcripts.format_turns_excerpt_with_meta(turns, focus_turn=0, max_chars=600)
+    assert meta["highest_contiguous_index"] == 0
+
+
+def test_extract_sparse_indices_and_ineligible_tail(isolated_env, monkeypatch):
+    _, root = isolated_env
+    T = transcripts.Turn
+    turns = [T(2 * i, "user", str(i) + "z" * 1000) for i in range(20)]
+    turns.extend([T(39, "tool", "result"), T(40, "assistant", "\u200b")])
+    ref = transcripts.SessionRef("codex", "sparse", "", 0)
+    monkeypatch.setattr(transcripts, "list_recent_sessions", lambda *a, **kw: [ref])
+
+    def read(ref, *, after_index, budget):
+        assert budget.remaining == 32 * 1024 * 1024
+        return [t for t in turns if t.index >= after_index]
+
+    monkeypatch.setattr(transcripts, "read_session_turns", read)
+    fake = FakeLLMRunner([{"candidates": []}] * 2)
+    for _ in range(2):
+        assert extract.run_extract(root, runner=fake)["ok"]
+    for t in turns[:-2]:
+        assert sum(f"[{t.index}:USER]" in prompt for _, prompt in fake.calls) == 1
+    state = extract.load_extract_state(root)["sessions"]["codex:sparse"]
+    assert state["last_turn_index"] == 41 and state["turn_schema"] == 2
+
+
+def test_active_short_session_and_idle_cutoff(isolated_env):
+    import os
+    import time
+
+    _, root = isolated_env
+    folder = core.expected_memory_dir(root).parent
+    folder.mkdir(parents=True)
+    line = json.dumps({"cwd": str(root), "type": "user", "content": "always use uv"}) + "\n"
+    active = folder / "active.jsonl"
+    idle = folder / "idle.jsonl"
+    active.write_text(line)
+    idle.write_text(line)
+    os.utime(idle, (time.time() - 25 * 3600,) * 2)
+    runner = FakeLLMRunner([{"candidates": []}])
+    extract.run_extract(root, runner=runner)
+    state = extract.load_extract_state(root)["sessions"]
+    assert state["claude:active"]["last_turn_index"] == 0
+    assert state["claude:idle"]["last_turn_index"] == 1
+    active.write_text(line + line.replace("always use uv", "additional context " * 10))
+    assert extract.run_extract(root, runner=runner)["sessions_succeeded"] == 1
+    assert "always use uv" in runner.calls[0][1]
+
+
+@pytest.mark.parametrize("tail", ["lines", "bytes"])
+def test_codex_legacy_cursor_migration_and_partial_read(isolated_env, tail):
+    home, root = isolated_env
+    folder = home / ".codex/sessions"
+    folder.mkdir(parents=True)
+    prompt = "do not skip this preference " * 10
+    rows = [
+        {"type": "session_meta", "payload": {"cwd": str(root), "id": "old"}},
+        {"type": "event_msg", "payload": {"type": "user_message", "message": prompt}},
+        {"type": "response_item", "payload": {"role": "user", "content": prompt}},
+    ]
+    padding = "{}\n" * 20000 if tail == "lines" else "x" * (8 * 1024 * 1024)
+    (folder / "test.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows) + padding)
+    extract.save_extract_state(root, {"sessions": {"codex:old": {"last_turn_index": 2}}})
+    fake = FakeLLMRunner([{"candidates": []}])
+    first = extract.run_extract(root, runner=fake)
+    assert first["partial"]
+    assert first["partial_sessions"] == ["codex:old"] and first["sessions_succeeded"] == 1
+    state = extract.load_extract_state(root)["sessions"]["codex:old"]
+    assert state["turn_schema"] == 2 and state["last_turn_index"] == 1
+    assert extract.run_extract(root, runner=fake)["sessions_scanned"] == 0
+
+
+@pytest.mark.parametrize("marker", ["[… 200 chars truncated …]", "[code block: 20 lines omitted]"])
+def test_grounding_rejects_discontinuous_wrong_or_short_quotes(marker):
+    turns = [transcripts.Turn(0, "user", f"first half\n{marker}\nsecond half"),
+             transcripts.Turn(1, "user", "other evidence")]
+    base = dict(file="topic.md", name="topic", type="project", description="test", content="body")
+    fake = FakeLLMRunner([{"candidates": [
+        dict(base, evidence_quote="first half second half"),
+        dict(base, evidence_quote="second half", evidence_turn=1),
+        dict(base, evidence_quote="rst half"),
+    ]}])
+    assert extract._extract_from_excerpt(fake, transcripts.SessionRef("omp", "sample", "", 0),
+                                         "", "", turns) == []
+
+
+def test_extract_unsupported_description_and_alias_type(isolated_env):
+    _, root = isolated_env
+    folder = core.expected_memory_dir(root).parent
+    folder.mkdir(parents=True)
+    (folder / "topic.jsonl").write_text(json.dumps({
+        "cwd": str(root), "type": "user", "content": "Release date 2026-01-01, batch 06. " * 6,
+    }))
+    fake = FakeLLMRunner([{"candidates": [dict(file="topic.md", name="topic", type="project",
+        aliases="bad", description="Release date 2026-06-01 --bogus", content="Release date",
+        evidence_quote="Release date", evidence_turn=0)]}])
+    result = extract.run_extract(root, runner=fake, auto_apply="low-risk")
+    candidate, = json.loads((Path(result["proposal_dir"]) / "proposal.json").read_text())["queued_for_review"]
+    assert candidate["aliases"] == [] and candidate["risk"] == "review"
+    assert candidate["ungrounded_literals"] == ["2026-06-01", "--bogus"]
+
+
+def test_dream_checks_project_and_new_literals_twice(isolated_env):
+    _, root = isolated_env
+    assert core.cmd_save(root, "topic.md", "topic", "Limit 128", "project", "Topic", "Use --safe") == 0
+    fake = FakeLLMRunner([{"actions": [
+        dict(action="sync_description", file="topic.md", description="Limit 128 --invented"),
+        dict(action="sync_description", file="topic.md", description="Limit 128 --safe"),
+    ]}])
+    proposal = Path(dream_engine.run_semantic_dream(root, runner=fake)["proposal_path"])
+    data = json.loads(proposal.read_text())
+    assert [a["risk"] for a in data["actions"]] == ["review", "low"]
+    proposal.write_text(json.dumps(dict(data, project=str(root.parent))))
+    result = dream_engine.apply_proposal(root, proposal, policy="all")
+    assert not result["ok"] and "project mismatch" in result["error"]
+    assert not (core.cache_dir(root) / "snapshots").exists()
+    data["actions"][0]["risk"] = "low"
+    proposal.write_text(json.dumps(data))
+    result = dream_engine.apply_proposal(root, proposal)
+    assert result["ok"] and len(result["applied"]) == 1 and result["skipped"][0]["reason"] == "held_for_review"
+    assert "--safe" in (core.expected_memory_dir(root) / "MEMORY.md").read_text()
+
+
+def test_dream_rollback_global_reactivation_and_auto_cold(isolated_env, monkeypatch):
+    _, root = isolated_env
+    assert core.cmd_save(root, "topic.md", "topic", "Notes", "project", "Topic", "New") == 0
+    assert core.cmd_save(root, "old.md", "old", "Older", "project", "Old", "Archived") == 0
+    mdir = core.expected_memory_dir(root)
+    dream_engine._archive_pointer_line(mdir, "old.md")
+    gdir = core.global_memory_dir()
+    gdir.mkdir(parents=True)
+    (gdir / "topic.md.off").write_text("Previous global body\n")
+    (gdir / "MEMORY-archive.md").write_text("# Archive\n\n- Topic (cold: `topic.md.off`)\n")
+    fake = FakeLLMRunner([{"actions": [
+        dict(action="add_aliases", file="topic.md", aliases=["alias"]),
+        dict(action="promote_to_global", file="topic.md"),
+    ]}])
+    proposal = Path(dream_engine.run_semantic_dream(root, runner=fake)["proposal_path"])
+    monkeypatch.setattr(core, "MAX_MEMORY_FILES", 2)
+
+    def state():
+        return {p: p.read_bytes() for folder in (mdir, gdir) for p in folder.iterdir()
+                if p.is_file() and ".bak.pre-" not in p.name}
+
+    before = state()
+    original_save = core.cmd_save
+
+    def fail_after_promotion(*args, **kwargs):
+        rc = original_save(*args, **kwargs)
+        if kwargs.get("scope") == "global" and rc == 0:
+            assert (mdir / "old.md.off").is_file()
+            assert not (gdir / "topic.md.off").exists()
+            assert "topic.md.off" not in (gdir / "MEMORY-archive.md").read_text()
+            return 7
+        return rc
+
+    monkeypatch.setattr(core, "cmd_save", fail_after_promotion)
+    result = dream_engine.apply_proposal(root, proposal, policy="all", allow_global=True)
+    assert "cmd_save returned 7" in result["error"] and result["rollback"]["ok"]
+    assert state() == before
+
+
+def test_dream_rollback_first_global_save_and_backup_names(isolated_env, monkeypatch):
+    _, root = isolated_env
+    name = "notes.bak.md"
+    assert core.cmd_save(root, name, "notes", "Notes", "project", "Notes", "Initial") == 0
+    folder = core.expected_memory_dir(root)
+    original = (folder / name).read_bytes()
+    (folder / "notes.md.bak.pre-test").write_text("skip")
+    fake = FakeLLMRunner([{"actions": [
+        dict(action="add_aliases", file=name, aliases=["alias"]),
+        dict(action="promote_to_global", file=name),
+    ]}])
+    proposal = Path(dream_engine.run_semantic_dream(root, runner=fake)["proposal_path"])
+    gdir = core.global_memory_dir()
+    assert not gdir.exists()
+    original_save = core.cmd_save
+
+    def failing_save(*args, **kwargs):
+        assert original_save(*args, **kwargs) == 0
+        if kwargs.get("scope") == "global":
+            assert (gdir / name).exists()
+            (gdir / "unrelated.md").write_text("keep")
+            return 7
+        return 0
+
+    monkeypatch.setattr(core, "cmd_save", failing_save)
+    result = dream_engine.apply_proposal(root, proposal, policy="all", allow_global=True)
+    assert not result["ok"] and "cmd_save returned 7" in result["error"] and result["rollback"]["ok"]
+    snapshot = core.cache_dir(root) / "snapshots" / result["snapshot_id"]
+    assert (snapshot / "memory" / name).read_bytes() == original == (folder / name).read_bytes()
+    assert not (snapshot / "memory/notes.md.bak.pre-test").exists()
+    assert not (gdir / name).exists() and not (gdir / "MEMORY.md").exists()
+    assert (gdir / "unrelated.md").read_text() == "keep"
+    monkeypatch.setattr(dream_engine, "rollback_snapshot", lambda *a, **kw: {"ok": False, "error": "failed check"})
+    failed = dream_engine.apply_proposal(root, proposal, policy="all", allow_global=True)
+    assert not failed["ok"] and "rollback failed: failed check" in failed["error"]

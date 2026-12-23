@@ -825,3 +825,94 @@ def test_cli_end_to_end_subprocess(tmp_path: Path) -> None:
     # 5. Uninstall cleanly
     subprocess.run([str(cli_bin), "uninstall"], env=env, check=True, capture_output=True)
 
+
+
+def test_session_instructions_and_omp_blocks():
+    binary = Path("agent-memory")
+    for render in (harnesses.render_shared_agents_block, harnesses.render_codex_block,
+                   harnesses.render_opencode_block, harnesses.render_kiro_steering_md,
+                   harnesses.render_agy_block):
+        text = render(binary)
+        for name in ("memory_sessions", "memory_session_show", "sessions", "session-show"):
+            assert name in text
+    ts = harnesses.render_omp_extension_ts(binary)
+    assert "global_agent_memory|shared_agent_memory|recent_agent_sessions" in ts
+    assert r'text.replace(BLOCKS, "\n")' in ts
+    assert "recent_cache_path" in ts and "recentMtime(cache.recentPath)" in ts
+
+
+def test_omp_extension_runtime(tmp_path, monkeypatch):
+    import shutil
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is unavailable")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ("CLAUDE_CONFIG_DIR", "AGENT_MEMORY_HOME", "AGENT_MEMORY_CONFIG"):
+        monkeypatch.delenv(key, raising=False)
+    root = tmp_path / "project"
+    (root / ".git").mkdir(parents=True)
+    folder = core.expected_memory_dir(root).parent
+    folder.mkdir(parents=True)
+    for sid in ("first", "second"):
+        (folder / f"{sid}.jsonl").write_text(json.dumps(
+            {"cwd": str(root), "type": "user", "content": f"prompt from {sid}"}))
+    config = core.shared_home() / "config.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text('{"hook":{"recent_sessions":2}}')
+    binary = tmp_path / "run-hook"
+    binary.write_text(f"""#!{sys.executable}
+import io, json, sys
+from pathlib import Path
+from agent_memory.cli import main
+payload = sys.stdin.read()
+with Path("calls").open("a") as f:
+    f.write(json.loads(payload)["session_id"] + "\\n")
+sys.stdin = io.StringIO(payload)
+sys.exit(main())
+""")
+    binary.chmod(0o700)
+    module = tmp_path / "extension.mts"
+    module.write_text(harnesses.render_omp_extension_ts(binary))
+    script = tmp_path / "exercise.mjs"
+    script.write_text(r"""
+import install from './extension.mts';
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+const [python, cache, config] = process.argv.slice(2);
+let before;
+install({on: (event, handler) => { assert.equal(event, "before_agent_start"); before = handler; }});
+const prompt = "A<global_agent_memory>STALE_BLOCK</global_agent_memory>B" +
+               "<shared_agent_memory>STALE_BLOCK</shared_agent_memory>C" +
+               "<recent_agent_sessions>STALE_BLOCK</recent_agent_sessions>D";
+let now = Date.now();
+Date.now = () => now;
+async function run(sessionId) {
+    const out = await before({systemPrompt: prompt}, {cwd: process.cwd(), sessionId});
+    assert.ok(out.systemPrompt.startsWith("A\nB\nC\nD\n\n"));
+    assert.ok(!out.systemPrompt.includes("STALE_BLOCK"));
+    return out.systemPrompt;
+}
+const first = await run("first");
+assert.ok(first.includes("prompt from second") && !first.includes("prompt from first"));
+assert.equal(await run("first"), first);
+const second = await run("second");
+assert.ok(second.includes("prompt from first") && !second.includes("prompt from second"));
+function stamp(offset) {
+    execFileSync(python, ["-c", "import os,sys; os.utime(sys.argv[1], ns=(int(sys.argv[2]),)*2)",
+                         cache, String(1800000000000000000n + offset)]);
+}
+stamp(0n);
+await run("second");
+stamp(1n);
+await run("second");
+writeFileSync(config, '{"hook":{"recent_sessions":0}}');
+now += 599999;
+assert.equal(await run("second"), second);
+now++;
+assert.ok(!(await run("second")).includes("<recent_agent_sessions"));
+assert.equal(readFileSync("calls", "utf8"), "first\nsecond\nsecond\nsecond\nsecond\n");
+""")
+    subprocess.run([node, script, sys.executable, core.cache_dir(root) / "recent-sessions.json", config],
+                   cwd=root, check=True, timeout=20)

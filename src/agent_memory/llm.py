@@ -11,10 +11,13 @@ Ollama `:cloud` tags) require explicit `allow_cloud: true` and always redact sec
 
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -91,6 +94,72 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     raise LLMError("model output did not contain a valid JSON object")
 
 
+def _number(name: str, value: Any) -> float | int:
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        if name in ("max_tokens", "max_retry_tokens"):
+            n = int(value)
+            if n <= 0 or (isinstance(value, float) and n != value):
+                raise ValueError
+            return n
+        n = float(value)
+        if not math.isfinite(n) or n < 0 or (name == "timeout_s" and n == 0):
+            raise ValueError
+        return n
+    except (TypeError, ValueError, OverflowError):
+        raise LLMError(f"invalid numeric value for {name}") from None
+
+
+def _read_response(resp: Any, deadline: float) -> bytes:
+    limit = 2 * 1024 * 1024
+    data = bytearray()
+    # HTTPResponse.read(n) may wait for multiple packets before returning.
+    read = resp.read1 if isinstance(resp, http.client.HTTPResponse) else resp.read
+    while time.monotonic() < deadline:
+        one_shot = False
+        try:
+            chunk = read(min(64 * 1024, limit + 1 - len(data)))
+        except TypeError:
+            if time.monotonic() >= deadline:
+                break
+            # Some in-memory response adapters only expose read().
+            chunk = resp.read()
+            one_shot = True
+        if time.monotonic() >= deadline:
+            break
+        if len(data) + len(chunk) > limit:
+            raise LLMError("response exceeds 2 MiB")
+        data.extend(chunk)
+        if not chunk or one_shot:
+            return bytes(data)
+    raise LLMError("response deadline exceeded")
+
+
+_HTTP_ERROR_TOKENS = frozenset({
+    "invalid_request_error", "rate_limit_error", "server_error", "authentication_error",
+    "permission_error", "not_found_error", "api_error", "overloaded_error",
+    "context_length_exceeded", "insufficient_quota", "model_not_found", "invalid_api_key",
+    "unsupported_parameter", "unsupported_value", "invalid_value", "billing_hard_limit_reached", "timeout",
+})
+
+
+def _http_status(exc: urllib.error.HTTPError, deadline: float) -> str:
+    if time.monotonic() >= deadline:
+        return ""
+    try:
+        obj = json.loads(exc.read(8192))
+    except Exception:
+        return ""
+    error = obj.get("error") if isinstance(obj, dict) else None
+    if not isinstance(error, dict):
+        return ""
+    return "".join(
+        f" {key}={error[key]}" for key in ("type", "code")
+        if isinstance(error.get(key), str) and error[key] in _HTTP_ERROR_TOKENS
+    )
+
+
 class LLMRunner:
     """Configured LLM runner with privacy redaction, timeouts, and strict JSON output."""
 
@@ -119,12 +188,8 @@ class LLMRunner:
         self._check_privacy_gate()
         outbound_user = security.redact_for_llm(user_prompt) if redact else user_prompt
         provider = str(self.spec.get("provider") or "openai_compat").lower()
-        effective_timeout = float(
-            self.spec.get("timeout_s") or timeout_s or 60
-        )
-        effective_max_tokens = int(
-            self.spec.get("max_tokens") or max_tokens or 2048
-        )
+        effective_timeout = _number("timeout_s", self.spec.get("timeout_s", 60 if timeout_s is None else timeout_s))
+        effective_max_tokens = _number("max_tokens", self.spec.get("max_tokens", 2048 if max_tokens is None else max_tokens))
 
         if provider == "openai_compat":
             raw = self._call_openai_compat(
@@ -161,22 +226,25 @@ class LLMRunner:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
+        token_param = self.spec.get("token_param", "max_tokens")
+        if token_param not in ("max_tokens", "max_completion_tokens"):
+            raise LLMError("invalid token_param")
         payload: dict[str, Any] = {
             "model": model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": float(self.spec.get("temperature", 0.0)),
-            "max_tokens": max_tokens,
+            token_param: max_tokens,
         }
+        if self.spec.get("temperature", 0.0) is not None:
+            payload["temperature"] = _number("temperature", self.spec.get("temperature", 0.0))
+        retry_cap = _number("max_retry_tokens", self.spec.get("max_retry_tokens", 16384))
         if self.spec.get("reasoning_effort"):
             payload["reasoning_effort"] = str(self.spec["reasoning_effort"])
         if self.spec.get("response_format_json", True):
             payload["response_format"] = {"type": "json_object"}
 
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         # When allow_cloud is False, bypass HTTP_PROXY/HTTPS_PROXY/system proxies so
         # localhost prompts cannot be silently routed off-machine.
         opener = (
@@ -184,45 +252,77 @@ class LLMRunner:
             if not self.allow_cloud
             else urllib.request.build_opener()
         )
-        try:
-            with opener.open(req, timeout=timeout_s) as resp:
-                raw_bytes = resp.read()
-        except urllib.error.HTTPError as exc:
-            # Retry once without response_format if server rejects json_object parameter.
-            if exc.code in {400, 422} and "response_format" in payload:
-                payload.pop("response_format", None)
-                req2 = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                try:
-                    with opener.open(req2, timeout=timeout_s) as resp2:
-                        raw_bytes = resp2.read()
-                except Exception as exc2:
-                    raise LLMError(f"HTTP error calling {url}: {exc2}") from exc2
-            else:
-                raise LLMError(f"HTTP {exc.code} calling {url}") from exc
-        except Exception as exc:
-            raise LLMError(f"transport error calling {url}: {exc}") from exc
+        deadline = time.monotonic() + timeout_s
+        retry_length = self.spec.get("retry_on_length", True) is True
+        step_down = {"max": "high", "xhigh": "high", "high": "medium", "medium": "low"}
+        for attempt in range(1, 4):
+            req = urllib.request.Request(
+                url, data=json.dumps(payload, ensure_ascii=False).encode(), headers=headers, method="POST",
+            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LLMError(f"model={model} deadline exceeded before attempt={attempt}")
+            try:
+                with opener.open(req, timeout=remaining) as resp:
+                    raw_bytes = _read_response(resp, deadline)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    if exc.code in {400, 422} and "response_format" in payload and attempt < 3:
+                        del payload["response_format"]
+                        continue
+                    status = _http_status(exc, deadline)
+                raise LLMError(f"HTTP {exc.code} model={model} attempt={attempt}{status}") from None
+            except LLMError:
+                raise
+            except Exception as exc:
+                raise LLMError(f"transport error model={model}: {type(exc).__name__}") from None
 
-        try:
-            data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-            choices = data.get("choices") or []
-            message = choices[0].get("message") or {}
-            content = message.get("content")
-            if isinstance(content, list):
-                content = "\n".join(
-                    str(part.get("text") or "") for part in content if isinstance(part, dict)
-                )
-            if not isinstance(content, str) or not content.strip():
-                raise LLMError("empty assistant message content")
-            return content
-        except LLMError:
-            raise
-        except Exception as exc:
-            raise LLMError(f"malformed OpenAI-compatible response: {exc}") from exc
+            try:
+                data = json.loads(raw_bytes)
+                choice = data["choices"][0]
+                message = choice.get("message") or {}
+                reason = choice.get("finish_reason")
+                content = message.get("content")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        str(part.get("text") or "") for part in content
+                        if isinstance(part, dict) and part.get("type") in (None, "text", "output_text")
+                    )
+                if not isinstance(content, str):
+                    content = ""
+                reasoning_chars = len(message.get("reasoning") or message.get("reasoning_content") or "")
+                usage = data.get("usage") or {}
+                details = usage.get("completion_tokens_details") or {}
+                completion = usage.get("completion_tokens")
+                reasoning = details.get("reasoning_tokens")
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                raise LLMError(f"malformed OpenAI-compatible response model={model}") from None
+
+            refused = reason in ("refusal", "content_filter") or bool(message.get("refusal"))
+            if not refused and reason != "length" and content.strip():
+                return content
+            if not refused and reason == "length" and retry_length and attempt < 3:
+                limit = min(max_tokens * 2, retry_cap)
+                effort = step_down.get(payload.get("reasoning_effort"))
+                if limit > max_tokens or effort:
+                    retry_length = False
+                    max_tokens = max(limit, max_tokens)
+                    payload[token_param] = max_tokens
+                    if effort:
+                        payload["reasoning_effort"] = effort
+                    continue
+
+            hint = ("refusal or content filter" if refused else
+                    'raise max_tokens or set reasoning_effort="low"')
+            if reason not in ("length", "stop", "refusal", "content_filter", "tool_calls", None):
+                reason = "other"
+            raise LLMError(
+                f"model={model} finish_reason={reason} content_chars={len(content)} "
+                f"reasoning_chars={reasoning_chars} completion_tokens={completion if isinstance(completion, int) else None} "
+                f"reasoning_tokens={reasoning if isinstance(reasoning, int) else None} "
+                f"max_tokens={max_tokens} attempt={attempt} – {hint}"
+            )
+        raise LLMError("request limit reached")
 
     def _call_cli(self, system_prompt: str, user_prompt: str, *, timeout_s: float) -> str:
         command = self.spec.get("command")
@@ -238,7 +338,8 @@ class LLMRunner:
                 command,
                 input=combined_prompt,
                 text=True,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 timeout=timeout_s,
                 check=False,
             )
@@ -247,8 +348,7 @@ class LLMRunner:
         except OSError as exc:
             raise LLMError(f"failed to execute CLI runner: {exc}") from exc
         if proc.returncode != 0:
-            stderr_tail = (proc.stderr or "").strip()[-300:]
-            raise LLMError(f"CLI runner exited with code {proc.returncode}: {stderr_tail}")
+            raise LLMError(f"CLI runner exited with code {proc.returncode}")
         return proc.stdout
 
 

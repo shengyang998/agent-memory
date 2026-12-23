@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -16,19 +17,19 @@ INVISIBLE_UNICODE_RE = re.compile(
 
 # XML-like framing tags used by harnesses to delimit trusted instructions or injected memory.
 SPOOFED_TAG_RE = re.compile(
-    r"</?(?:shared_agent_memory|global_agent_memory|system-reminder|"
+    r"</?(?:shared_agent_memory|global_agent_memory|agent_session_transcript|recent_agent_sessions|system-reminder|"
     r"HOOK_INSTRUCTION|system_message|system-instruction)\b",
     re.IGNORECASE,
 )
 
 # Wrapper and framing tags neutralized by hook.py around injected memory blocks.
 WRAPPER_TAG_RE = re.compile(
-    r"<(/?(?:shared_agent_memory|global_agent_memory|system-reminder|"
+    r"<(/?(?:shared_agent_memory|global_agent_memory|agent_session_transcript|recent_agent_sessions|system-reminder|"
     r"HOOK_INSTRUCTION|system_message|system-instruction)\b)",
     re.IGNORECASE,
 )
 
-PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
+PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----")
 
 # High-confidence credential patterns (ASCII boundaries so CJK-adjacent tokens still match).
 _ASCII_BOUNDARY_L = r"(?<![A-Za-z0-9_-])"
@@ -49,9 +50,9 @@ CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])")
 PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?\d{3,4}[-.\s]?\d{4})(?!\d)")
 HOME_PATH_RE = re.compile(r"(/(?:Users|home)/)([^/\s\"'`<>]+)")
-INJECTED_BLOCK_RE = re.compile(
-    r"<(shared_agent_memory|global_agent_memory)\b[^>]*>.*?</\1>",
-    re.IGNORECASE | re.DOTALL,
+_INJECTED_TAG = re.compile(
+    r"<(/?)(shared_agent_memory|global_agent_memory|agent_session_transcript|recent_agent_sessions)\b[^<>]*>",
+    re.IGNORECASE,
 )
 
 
@@ -123,6 +124,9 @@ def validate_write_fields(fields: dict[str, str | None]) -> list[dict[str, str]]
     for field_name, value in fields.items():
         if value:
             findings.extend(scan_text(value, field=field_name))
+            if find_redaction_placeholders(value):
+                findings.append({"field": field_name, "rule": "redaction_placeholder",
+                                 "detail": "contains an unresolved redaction placeholder"})
     return findings
 
 
@@ -160,27 +164,100 @@ def escape_wrapper_tags(text: str) -> str:
     return WRAPPER_TAG_RE.sub(r"&lt;\1", text)
 
 
+def paired_blocks(text: str, pattern: re.Pattern[str]) -> Iterator[tuple[str, int, int]]:
+    """Yield outer paired headers and end offsets in opening order, even with orphan tags."""
+    stacks: dict[str, list[int]] = {}
+    pairs: dict[int, tuple[re.Match, int]] = {}
+    for tag in pattern.finditer(text):
+        stack = stacks.setdefault(tag[2].lower(), [])
+        if not tag[1]:
+            stack.append(tag.start())
+            pairs[tag.start()] = (tag, 0)
+        elif stack:
+            start = stack.pop()
+            pairs[start] = (pairs[start][0], tag.end())
+    end = 0
+    for header, stop in pairs.values():
+        if stop and header.start() >= end:
+            yield header.group(), header.start(), stop
+            end = stop
+
+
+def injected_blocks(text: str) -> Iterator[tuple[str, int, int]]:
+    return paired_blocks(text, _INJECTED_TAG)
+
+
+def strip_paired_blocks(text: str, pattern: re.Pattern[str], replacement: str = "") -> str:
+    parts = []
+    start = 0
+    for _, left, right in paired_blocks(text, pattern):
+        parts.extend((text[start:left], replacement))
+        start = right
+    parts.append(text[start:])
+    return "".join(parts)
+
+
 def strip_injected_memory_blocks(text: str) -> str:
-    """Remove injected shared/global memory blocks from transcripts to prevent echo loops."""
-    return INJECTED_BLOCK_RE.sub("[injected-memory-omitted]", text)
+    """Remove paired memory blocks in linear time without joining neighboring words."""
+    return strip_paired_blocks(text, _INJECTED_TAG, "[injected-memory-omitted]")
+
+
+def redact_secrets(text: str) -> str:
+    """Remove secrets and framing while retaining local contact and path context."""
+    out = strip_injected_memory_blocks(INVISIBLE_UNICODE_RE.sub("", CONTROL_CHAR_RE.sub("", text)))
+    out = re.sub(
+        r"-----BEGIN ((?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?)-----.*?(?:-----END \1-----|\Z)",
+        "[REDACTED_PRIVATE_KEY]", out, flags=re.DOTALL,
+    )
+    for label, pattern in CREDENTIAL_PATTERNS:
+        out = pattern.sub(f"[REDACTED_{label.upper()}]", out)
+    return out
+
+
+def sanitize_transcript_for_display(text: str) -> str:
+    return escape_wrapper_tags(redact_secrets(text))
 
 
 def redact_for_llm(text: str) -> str:
-    """Redact secrets, PII, local usernames, and injected memory blocks before LLM calls."""
-    out = strip_injected_memory_blocks(text)
-    out = re.sub(
-        r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
-        r"(?:[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|"
-        r"[\s\S]*\Z)",
-        "[REDACTED_PRIVATE_KEY]",
-        out,
-    )
-    out = PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", out)
-    for label, pattern in CREDENTIAL_PATTERNS:
-        out = pattern.sub(f"[REDACTED_{label.upper()}]", out)
-    out = EMAIL_RE.sub("[REDACTED_EMAIL]", out)
+    out = EMAIL_RE.sub("[REDACTED_EMAIL]", redact_secrets(text))
     out = PHONE_RE.sub("[REDACTED_PHONE]", out)
-    out = HOME_PATH_RE.sub(r"\1<user>", out)
-    out = CONTROL_CHAR_RE.sub("", out)
-    out = INVISIBLE_UNICODE_RE.sub("", out)
-    return out
+    return escape_wrapper_tags(HOME_PATH_RE.sub(r"\1<user>", out))
+
+
+# Consume URLs intact, including query parameters that contain a home token.
+_HOME_TOKEN = re.compile(
+    r"""\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'\x60<>]*(?:<user>[^\s"'\x60<>]*)*"""
+    r"""|(?<![:/\w])/(Users|home)/<user>(?=$|[/\s"'\x60<>.,;:!?)])"""
+)
+
+
+def restore_home_paths(text: str, home: Path | None = None) -> str:
+    target = str(home or Path.home())
+    prefix = next((part for part in ("Users", "home") if target.startswith(f"/{part}/")), None)
+    return _HOME_TOKEN.sub(lambda m: target if m[1] and prefix in (None, m[1]) else m[0], text)
+
+
+def find_redaction_placeholders(text: str) -> list[str]:
+    return re.findall(r"\[REDACTED_[A-Z0-9_]+\]|/(?:Users|home)/<user>", text)
+
+
+_LITERAL = re.compile(
+    r"https?://[^\s\x60]+|(?<!\w)~?/[^\s\x60]+|--[\w-]+|"
+    r"[vV]\d+(?:\.\d+)*|\d+(?:\.\d+)+|\d{4}-\d{2}-\d{2}|(?<!\w)\d+(?!\w)|\d{2,}|\x60[^\x60\n]+\x60"
+)
+_LIST_MARKER = re.compile(r"(?m)^[^\S\n]*\d+\.\s+")
+
+
+def missing_literals(text: str, evidence: str) -> list[str]:
+    """Check whole numeric values and exact paths, flags, URLs and inline commands."""
+    missing = []
+    evidence = _LIST_MARKER.sub("", evidence)
+    for match in _LITERAL.finditer(_LIST_MARKER.sub("", text)):
+        value = match.group().rstrip(".,;:!?)。").strip("\x60")
+        # A longer version, flag or path must not validate a shorter literal.
+        if not value:
+            continue
+        boundary = r"(?![\w/-]|\.\w)" if value.startswith(("/", "~/", "--", "http")) else r"(?!\w|\.\d)"
+        if not re.search(r"(?<![\w.])" + re.escape(value) + boundary, evidence):
+            missing.append(value)
+    return list(dict.fromkeys(missing))

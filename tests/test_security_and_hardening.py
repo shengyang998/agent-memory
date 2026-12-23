@@ -442,3 +442,57 @@ def test_static_dream_fixes_nested_provenance_yaml_date_and_locators(
     # Summary vs body update drift detected
     assert len(rep["summary_drift"]) == 1
     assert rep["summary_drift"][0]["file"] == "feedback_nested.md"
+
+
+def test_linear_wrapper_scanner_pem_and_orphans():
+    unmatched = "<recent_agent_sessions>" * 2000
+    start = time.perf_counter()
+    clean = security.strip_injected_memory_blocks(unmatched)
+    assert time.perf_counter() - start < 0.05
+    assert clean == unmatched
+    assert security.redact_for_llm("</shared_agent_memory>") == "&lt;/shared_agent_memory>"
+    for kind in ("CERTIFICATE", "PUBLIC KEY", "RSA PUBLIC KEY", "PGP PRIVATE KEY BLOCK"):
+        pem = f"-----BEGIN {kind}-----\nbody\n-----END {kind}-----"
+        assert security.redact_secrets(pem) == ("[REDACTED_PRIVATE_KEY]" if "PRIVATE" in kind else pem)
+
+
+def test_home_restoration_boundaries_and_foreign_placeholders(tmp_path):
+    mac = Path("/Users") / tmp_path.name
+    linux = Path("/home") / tmp_path.name
+    for token, target, foreign in [("/Users/<user>", mac, linux), ("/home/<user>", linux, mac)]:
+        for suffix in (" ", chr(96), ".", ",", ")", "/dir", ""):
+            assert security.restore_home_paths(token + suffix, target) == str(target) + suffix
+            assert security.restore_home_paths(token + suffix, tmp_path) == str(tmp_path) + suffix
+        assert security.find_redaction_placeholders(security.restore_home_paths(token, foreign)) == [token]
+        for prefix in ("https://example.org", "https://example.org/?to=", "file://", ":", "a"):
+            assert security.restore_home_paths(prefix + token, target) == prefix + token
+
+
+def test_wrapper_attributes_and_tool_hint(isolated_env, monkeypatch):
+    import xml.etree.ElementTree as ET
+    from agent_memory import sessions, transcripts
+
+    home, _ = isolated_env
+    root = home / 'a&"<recent_agent_sessions>'
+    gdir = home / 'global&"<>'
+    gdir.mkdir()
+    (gdir / "MEMORY.md").write_text("global")
+    monkeypatch.setattr(core, "global_memory_dir", lambda: gdir)
+    monkeypatch.setattr(core, "expected_memory_dir", lambda _: root)
+    special = 'x&"<>'
+    text = hook.build_session_payload(core, root, special, "</shared_agent_memory>")["content"]
+    assert text.count("</shared_agent_memory>") == 1 and "<recent_agent_sessions>" not in text
+    headers = [ET.fromstring(line + "</" + line.split()[0][1:] + ">").attrib
+               for line in text.splitlines() if line.startswith(("<global_agent_memory ", "<shared_agent_memory "))]
+    assert headers == [{"memory_dir": str(gdir), "harness": special},
+                       {"project": str(root), "memory_dir": str(root), "harness": special, "empty": "true"}]
+    ref = transcripts.SessionRef(special, special, "", 0)
+    monkeypatch.setattr(transcripts, "find_session_by_id", lambda *a, **kw: ref)
+    attrs = ET.fromstring(sessions.show_session(root, "claude/test")["content"]).attrib
+    assert attrs["harness"] == attrs["id"] == special
+
+
+def test_write_rejects_unrestored_foreign_home(isolated_env):
+    _, root = isolated_env
+    assert core.cmd_save(root, "topic.md", "topic", "Topic", "project", "Topic", "See /home/<user>/dir") != 0
+    assert not (core.expected_memory_dir(root) / "topic.md").exists()
